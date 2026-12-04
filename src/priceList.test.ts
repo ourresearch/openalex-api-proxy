@@ -74,7 +74,7 @@ describe("the Worker charges the price list (oxjob #1886)", () => {
         };
     }
 
-    it.each(["/content/works/W3038568908.pdf", "/content/works/W3038568908.grobid-xml"])(
+    it.each(["/content/works/W3038568908.pdf", "/content/works/W3038568908.grobid-xml", "/content/works/W3038568908.jats-xml"])(
         "HEAD %s is free and says so; GET still costs 100", async (path) => {
             const w = contentWorker();
             const env = { ...HD, CONTENT_WORKER: w.CONTENT_WORKER };

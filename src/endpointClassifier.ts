@@ -219,11 +219,11 @@ export function classifyEndpoint(
         return { type: 'profile_fix', creditCost: 0 };
     }
 
-    // Content downloads: /works/{work_id}.pdf or .grobid-xml (for content.openalex.org)
+    // Content downloads: /works/{work_id}.pdf, .grobid-xml or .jats-xml (for content.openalex.org; JATS: oxjob #2876)
     // Match paths with file extensions, including /content/* prefix from api.openalex.org
     // A HEAD sends the file's headers and no bytes, and the docs price downloads, so it is free (oxjob #1886: it was
     // charged the full 100). The content worker serves the bytes itself, never a signed link a HEAD could leak.
-    if (/^(content\/)?works\/[^/]+\.(pdf|grobid-xml)$/i.test(normalized)) {
+    if (/^(content\/)?works\/[^/]+\.(pdf|grobid-xml|jats-xml)$/i.test(normalized)) {
         return { type: 'content', creditCost: opts.method?.toUpperCase() === 'HEAD' ? 0 : 100 };
     }
 

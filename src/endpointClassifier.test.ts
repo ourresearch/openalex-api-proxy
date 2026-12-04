@@ -259,6 +259,14 @@ describe('endpointClassifier', () => {
             expect(result.type).toBe('content');
             expect(result.creditCost).toBe(100);
         });
+
+        it('classifies /works/W123.jats-xml as content (100 credits)', () => {
+            for (const path of ['/works/W123.jats-xml', '/content/works/W123.jats-xml']) {
+                const result = classifyEndpoint(path);
+                expect(result.type).toBe('content');
+                expect(result.creditCost).toBe(100);
+            }
+        });
     });
 
     describe('semantic search endpoints (10 credits)', () => {
@@ -738,7 +746,7 @@ describe('every entity endpoint charges the price list (oxjob #1886)', () => {
     });
 
     it('a HEAD on a content file is free; a download still costs 100', () => {
-        for (const path of ['/works/W3038568908.pdf', '/content/works/W3038568908.pdf', '/works/W1.grobid-xml']) {
+        for (const path of ['/works/W3038568908.pdf', '/content/works/W3038568908.pdf', '/works/W1.grobid-xml', '/works/W1.jats-xml']) {
             expect(price(path, '', { method: 'HEAD' })).toBe('content:0');
             expect(price(path, '', { method: 'head' })).toBe('content:0');
             expect(price(path, '', { method: 'GET' })).toBe('content:100');
