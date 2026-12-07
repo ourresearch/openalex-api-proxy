@@ -11,6 +11,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { extractText } from './extractText';
 import { parsePublicationsJson } from './parseClaudeResponse';
+import { mapPool } from './pool';
 import {
   matchPublication,
   setApiKey,
@@ -31,6 +32,12 @@ export interface Env {
 // workers.dev URL with CORS *, so only signed-in OpenAlex users may parse,
 // and uploads are capped (oxjob #1782).
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+
+// Publications are matched this many at a time (oxjob #2744). One at a time, a long list timed out on the website
+// (it waited 2 minutes): a 69-entry list that OpenAlex mostly doesn't hold took 254 s to match alone, because each
+// such entry runs up to five searches with Jev saying "none" to each. Four lanes took 60 s for the same list, at most
+// 9 OpenAlex requests started in any second (each lane still pauses 200 ms between searches and publications).
+const MATCH_CONCURRENCY = 4;
 
 async function isSignedIn(request: Request, env: Env): Promise<boolean> {
   const auth = request.headers.get('Authorization') || '';
@@ -133,49 +140,53 @@ async function handleParseCv(request: Request, env: Env): Promise<ParseCvRespons
   // Set API key for authenticated requests (avoids 429 rate limits)
   setApiKey(env.OPENALEX_API_KEY);
   setJevKey(env.TYPESAFE_API_KEY);
-  console.log('Matching against OpenAlex...');
-  const matched: MatchedWork[] = [];
-  const unmatched: CvPublication[] = [];
+  console.log(`Matching against OpenAlex (${MATCH_CONCURRENCY} at a time)...`);
+  const apiBase = env.OPENALEX_API_BASE || 'https://api.openalex.org';
+  const authorShortId = authorId.replace('https://openalex.org/', '').toUpperCase();
+  const matchStart = Date.now();
 
-  for (const pub of publications) {
+  // Each call answers a match or the publication itself (unmatched); it never throws, so one bad entry can't stop
+  // the others. Answers come back in the CV's order.
+  const answers = await mapPool(publications, MATCH_CONCURRENCY, async (pub): Promise<MatchedWork | CvPublication> => {
     try {
-      const apiBase = env.OPENALEX_API_BASE || 'https://api.openalex.org';
       const found = await matchPublication(pub, apiBase);
-      if (found) {
-        const oaWork = found.work;
-        // Check if this work is already linked to the author
-        const authorShortId = authorId
+      if (!found) return pub;
+      const oaWork = found.work;
+      // Check if this work is already linked to the author
+      const isAlreadyLinked = oaWork.authorships?.some((a: any) => {
+        const aid = (a.author?.id || '')
           .replace('https://openalex.org/', '')
           .toUpperCase();
-        const isAlreadyLinked = oaWork.authorships?.some((a: any) => {
-          const aid = (a.author?.id || '')
-            .replace('https://openalex.org/', '')
-            .toUpperCase();
-          return aid === authorShortId;
-        });
-
-        matched.push({
-          cvPublication: pub,
-          oaWork: {
-            id: oaWork.id,
-            display_name: oaWork.display_name,
-            publication_year: oaWork.publication_year,
-            authorships: oaWork.authorships,
-            primary_location: oaWork.primary_location,
-          },
-          alreadyLinked: !!isAlreadyLinked,
-          match: { matcher: found.matcher, p: found.p },
-        });
-      } else {
-        unmatched.push(pub);
-      }
-      // Rate limit: ~5 requests per second
-      await delay(200);
+        return aid === authorShortId;
+      });
+      return {
+        cvPublication: pub,
+        oaWork: {
+          id: oaWork.id,
+          display_name: oaWork.display_name,
+          publication_year: oaWork.publication_year,
+          authorships: oaWork.authorships,
+          primary_location: oaWork.primary_location,
+        },
+        alreadyLinked: !!isAlreadyLinked,
+        match: { matcher: found.matcher, p: found.p },
+      };
     } catch (err: any) {
-      console.error(`Error matching "${pub.title}":`, err.message);
-      unmatched.push(pub);
+      console.error(`Error matching "${pub.title}":`, err?.message);
+      return pub;
+    } finally {
+      // Rate limit: each lane pauses between publications
+      await delay(200);
     }
+  });
+
+  const matched: MatchedWork[] = [];
+  const unmatched: CvPublication[] = [];
+  for (const a of answers) {
+    if ('oaWork' in a) matched.push(a);
+    else unmatched.push(a);
   }
+  console.log(`Matched ${publications.length} publications in ${((Date.now() - matchStart) / 1000).toFixed(1)} s`);
 
   console.log(`Done: ${matched.length} matched, ${unmatched.length} unmatched`);
 
@@ -228,6 +239,14 @@ ${truncated}`,
       },
     ],
   });
+
+  // A list too long for one answer is cut off mid-JSON (oxjob #2744): say so, instead of "Failed to parse".
+  if (response.stop_reason === 'max_tokens') {
+    console.error(`Claude hit max_tokens on ${truncated.length} chars of CV text`);
+    throw new Error(
+      'Your file lists more publications than we can read at once. Please split it into smaller files (about 50 entries each) and upload them one at a time.'
+    );
+  }
 
   const textBlock = response.content.find((b: any) => b.type === 'text');
   if (!textBlock) {
