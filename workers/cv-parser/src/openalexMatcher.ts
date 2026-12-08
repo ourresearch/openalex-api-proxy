@@ -370,6 +370,8 @@ async function fetchJson(url: string): Promise<any | null> {
     const resp = await fetch(fullUrl, { headers });
     if (!resp.ok) {
       console.log(`  API error ${resp.status} for: ${fullUrl.substring(0, 150)}`);
+      // Release the unread body: an open one holds one of the Worker's 6 connections, and 4 lanes match at once (#2744).
+      await resp.body?.cancel().catch(() => {});
       return null;
     }
     return await resp.json();

@@ -115,6 +115,7 @@ async function ask(citation: string, citationYear: number | null, shown: any[], 
     });
     if (!resp.ok) {
       console.log(`  Jev error ${resp.status} (${resp.headers.get('x-typesafe-request-id') ?? 'no request id'})`);
+      await resp.body?.cancel().catch(() => {}); // release the connection (#2744)
       return null;
     }
     const data: any = await resp.json();
