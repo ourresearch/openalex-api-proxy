@@ -58,7 +58,9 @@ const ENTITY_TYPES = new Set(['works', 'authors', 'sources', 'institutions',
 const NAMED_ID_FAMILIES = new Set(['keywords', 'awards', 'fields', 'subfields', 'domains', 'sdgs',
                                    'countries', 'continents', 'languages', 'work-types', 'source-types',
                                    'institution-types', 'licenses', 'study-designs', 'indexes', 'source-lists',
-                                   'oa-statuses', 'locations', 'raw-affiliation-strings']);
+                                   'oa-statuses', 'locations', 'raw-affiliation-strings',
+                                   // clinical trials and their vocabularies, priced as awards (oxjob #3262)
+                                   'clinical-trials', 'trial-phases', 'trial-statuses', 'intervention-types']);
 
 // The origin's own routes under a family (/keywords/histogram/x runs an aggregation), answered before its
 // /<family>/<path:id> lookup, so they are never a lookup; and /random runs a random-score query (priced as a list).

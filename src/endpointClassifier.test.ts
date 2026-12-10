@@ -680,7 +680,8 @@ describe('every entity endpoint charges the price list (oxjob #1886)', () => {
         '/sdgs/3', '/countries/US', '/continents/Q46', '/languages/en', '/work-types/article', '/source-types/journal',
         '/institution-types/education', '/licenses/cc-by', '/study-designs/observational-study', '/indexes/crossref',
         '/source-lists/cwts-core', '/oa-statuses/gold', '/locations/doi:10.7717/peerj.4375',
-        '/locations/pmh:oai:arXiv.org:2101.00001',
+        '/locations/pmh:oai:arXiv.org:2101.00001', '/clinical-trials/R12', '/clinical-trials/nct:NCT01131676',
+        '/clinical-trials/NCT01131676', '/trial-phases/phase-3', '/trial-statuses/recruiting', '/intervention-types/drug',
     ])('a lookup of one record is free: %s', (path) => {
         expect(price(path)).toBe('singleton:0');
     });
@@ -696,7 +697,7 @@ describe('every entity endpoint charges the price list (oxjob #1886)', () => {
         '/keywords', '/awards', '/fields', '/subfields', '/domains', '/sdgs', '/countries', '/continents', '/languages',
         '/work-types', '/source-types', '/institution-types', '/licenses', '/study-designs', '/indexes', '/source-lists',
         '/oa-statuses', '/locations', '/raw-affiliation-strings', '/people', '/journals', '/types', '/entities/works',
-        '/v2/works',
+        '/v2/works', '/clinical-trials', '/trial-phases',
     ])('a search on %s costs 10 like any search, and its list 1', (path) => {
         expect(price(path, 'search=cancer')).toBe('search:10');
         expect(price(path, 'filter=display_name.search:cancer')).toBe('search:10');
