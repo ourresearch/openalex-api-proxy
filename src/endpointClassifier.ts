@@ -106,15 +106,19 @@ const OPENALEX_ID_PATTERN = /^[A-Za-z]?\d+$/;
 // External ID prefixes that indicate a singleton lookup (e.g., doi:10.1038/..., pmid:29456894)
 const EXTERNAL_ID_PREFIXES = [
     'doi:', 'pmid:', 'pmcid:', 'mag:', 'openalex:',
-    'orcid:', 'ror:', 'wikidata:', 'issn:', 'issn_l:', 'scopus:'
+    'orcid:', 'ror:', 'wikidata:', 'issn:', 'issn_l:', 'scopus:',
+    'arxiv:', 'crossref:'  // /works/arxiv:2305.18290, /funders/crossref:100000001 (oxjob #3353)
 ];
+
+// A bare DOI as the id (/works/10.7717/peerj.4375), which the origin looks up as one record (oxjob #3353)
+const BARE_DOI = /^10\.\d{4,9}\/./;
 
 // The same external IDs written as URLs, which the origin's /<entity>/<path:id> routes also look up as one record
 // (oxjob #1686): /works/https://doi.org/10.7717/peerj.4375, /works/doi.org/..., /works/https://dx.doi.org/...,
 // /authors/https://orcid.org/..., /institutions/https://ror.org/..., /works/https://openalex.org/W123. Scheme
 // optional, and "//" may arrive collapsed to "/". A form the origin doesn't resolve 404s, and errors are free, so
 // matching a host here never makes a list free.
-const EXTERNAL_ID_URL = /^(?:https?:\/\/?)?(?:www\.|dx\.)?(?:doi\.org|orcid\.org|ror\.org|openalex\.org|wikidata\.org|scopus\.com)\/./;
+const EXTERNAL_ID_URL = /^(?:https?:\/\/?)?(?:www\.|dx\.)?(?:doi\.org|orcid\.org|ror\.org|openalex\.org|wikidata\.org|scopus\.com|arxiv\.org|pubmed\.ncbi\.nlm\.nih\.gov)\/./;
 
 /**
  * Does a filter= value hold a search filter? Any key with a `.search` part is one (title.search, text.search,
@@ -396,6 +400,7 @@ function isSingletonIdentifier(idPath: string): boolean {
     }
     if (OPENALEX_ID_PATTERN.test(id.split('/')[0])) return true;
     if (EXTERNAL_ID_PREFIXES.some(prefix => id.startsWith(prefix))) return true;
+    if (BARE_DOI.test(id)) return true;
     return EXTERNAL_ID_URL.test(id);
 }
 

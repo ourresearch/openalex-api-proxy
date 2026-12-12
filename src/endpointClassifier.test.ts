@@ -143,6 +143,21 @@ describe('endpointClassifier', () => {
 
     // oxjob #1686: the docs say lookups by DOI are free, and agents pass the DOI URL they have. Each form below
     // returned the record at the origin (probed 2026-10-15) but was billed as a 1-credit list.
+    describe('lookups the docs call free are free (oxjob #3353)', () => {
+        const free = (path: string) => expect(classifyEndpoint(path, new URLSearchParams())).toEqual({ type: 'singleton', creditCost: 0 });
+        it.each([
+            '/works/arxiv:2305.18290',
+            '/works/arxiv:hep-th/9711200',
+            '/works/10.7717/peerj.4375',
+            '/works/https://arxiv.org/abs/2305.18290',
+            '/works/https://pubmed.ncbi.nlm.nih.gov/29456894',
+            '/funders/crossref:100000001',
+        ])('%s', free);
+        it('a list is still a list', () => {
+            expect(classifyEndpoint('/works', new URLSearchParams('filter=doi:10.7717/peerj.4375')).type).not.toBe('singleton');
+        });
+    });
+
     describe('external IDs written as URLs are singletons (oxjob #1686)', () => {
         const free = (path: string) => expect(classifyEndpoint(path, new URLSearchParams())).toEqual({ type: 'singleton', creditCost: 0 });
 
