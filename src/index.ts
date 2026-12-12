@@ -1875,6 +1875,12 @@ const handler = {
             newHeaders.set("Cache-Control", "public, max-age=3600");
         }
 
+        // An edge-cached count probe leaves Cloudflare with max-age=14400, errors too: a browser that asked for a page
+        // before it existed replayed the 404 for 4 hours (oxjob #3262). Browsers keep no error; the edge's 5 min stays.
+        if (isCountProbe && !response.ok) {
+            newHeaders.set("Cache-Control", "no-store");
+        }
+
         // Drop Content-Length from HEAD responses on the API path (oxjob #848).
         // The origin answers a HEAD by running the query and discarding the body,
         // so the length it reports describes *that* execution. List/search bodies
