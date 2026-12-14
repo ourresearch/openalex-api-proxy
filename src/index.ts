@@ -30,7 +30,7 @@ import { loadEnforcement, matchEnforcement, enforceBucket, enforceSpent, markEnf
 import { bucketSharesFor, perSecondLimitFor } from "./highRps";
 import { booleanSearchLimit, perSecondLimitsBody, RATE_LIMITS_DOCS, SEMANTIC_PER_SECOND, WIDE_OR_PER_SECOND } from "./perSecondLimits";
 import { setOriginKey } from "./originKey";
-import { originAbortMs, LONG_ORIGIN_ABORT_MS } from "./originAbort";
+import { originAbortMs, ORIGIN_ABORT_MS, LONG_ORIGIN_ABORT_MS, ORIGIN_WAIT_HEADER } from "./originAbort";
 import { gatewayTimeoutBody } from "./gatewayTimeout";
 
 export interface Env extends SentryEnv {
@@ -366,7 +366,8 @@ const handler = {
                 try {
                     const headers = new Headers({ "User-Agent": "OpenAlex-Proxy/1.0", "Accept": "application/json" });
                     setOriginKey(headers, env, u);
-                    const r = await fetch(u, { headers, signal: AbortSignal.timeout(9000) });
+                    headers.set(ORIGIN_WAIT_HEADER, String(ORIGIN_ABORT_MS));
+                    const r = await fetch(u, { headers, signal: AbortSignal.timeout(ORIGIN_ABORT_MS) });
                     if (!r.ok) return [];
                     const j = await r.json() as { results?: unknown[] };
                     return Array.isArray(j.results) ? j.results : [];
@@ -1759,6 +1760,7 @@ const handler = {
                 signal: AbortSignal.timeout(LONG_ORIGIN_ABORT_MS)
             };
         } else {
+            proxyReq.headers.set(ORIGIN_WAIT_HEADER, String(abortMs));
             fetchInit = { signal: AbortSignal.timeout(abortMs) };
         }
 
