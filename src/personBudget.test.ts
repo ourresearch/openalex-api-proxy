@@ -36,7 +36,7 @@ db.keys.set('prepaid-old', row('user-p2', { onetime_credits_balance: 50_000, one
 
 const HD = { HYPERDRIVE: { connectionString: 'postgres://test' } };
 const key = (k: string) => ({ Authorization: `Bearer ${k}` });
-const spent = (bucket: string) => ({ [bucket]: { counter: { count: 10_000, date: today() } } });
+const spent = (bucket: string) => ({ [bucket]: { counter: { count: 10_000, date: today(bucket) } } });
 
 afterEach(() => { vi.unstubAllGlobals(); db.writes.length = 0; });
 
@@ -76,7 +76,7 @@ describe("a person's keys share one day (oxjob #1725)", () => {
     });
 
     it('/rate-limit reports the person bucket, from any of their keys', async () => {
-        const used = { 'credits:user:user-r1': { counter: { count: 4_000, date: today() } } };
+        const used = { 'credits:user:user-r1': { counter: { count: 4_000, date: today('credits:user:user-r1') } } };
         for (const k of ['rot-new', 'rot-old']) {
             const { res } = await runWorker('/rate-limit', { headers: key(k), env: HD, buckets: used });
             expect(res.status).toBe(200);

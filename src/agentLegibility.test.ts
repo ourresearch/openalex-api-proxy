@@ -7,6 +7,7 @@ import { VERIFIED_ASSISTANT_HEADER } from './verifiedAssistant';
 import { keylessNoticeFor } from './keylessNotice';
 import { API_ROOT, isApiRootRequest } from './apiRoot';
 import worker from './index';
+import { budgetDay, resetMinuteOf } from './dailyReset';
 
 // Keyed requests look their key up in Postgres. 'bad-key' is unknown (401); any other key fails open to a valid
 // key at 100,000 credits a day, which is all these tests need.
@@ -24,8 +25,8 @@ vi.mock('pg', () => ({
 const TOKEN = 'test-verified-assistant-token-0123456789abcdef';
 const UI_SECRET = 'test-ui-hmac-secret';
 const IP = '203.0.113.9';
-const today = () => new Date().toISOString().split('T')[0];
-const SPENT = { [`credits:${IP}`]: { counter: { count: 1000, date: today() } } };
+const today = (bucket: string) => budgetDay(resetMinuteOf(bucket), Date.now());
+const SPENT = { [`credits:${IP}`]: { counter: { count: 1000, date: today(`credits:${IP}`) } } };
 
 const LIST_BODY = '{"meta": {"count": 5, "db_response_time_ms": 12, "page": 1, "per_page": 1}, "results": [{"id": "https://openalex.org/W1"}]}';
 const KEYLESS_NOTICE = keylessNoticeFor(new URLSearchParams(), 0.1);

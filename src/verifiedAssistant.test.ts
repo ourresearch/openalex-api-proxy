@@ -69,7 +69,7 @@ describe('verified AI assistants on the API path (oxjob #1686)', () => {
     });
 
     it("its budget is its own: an IP whose keyless budget is spent still serves the assistant", async () => {
-        const spent = { [`credits:${IP}`]: { counter: { count: 1000, date: today() } } };
+        const spent = { [`credits:${IP}`]: { counter: { count: 1000, date: today(`credits:${IP}`) } } };
         expect((await run(SEARCH, { buckets: spent })).res.status).toBe(429);
         expect((await run(SEARCH, { buckets: spent, headers: ASSISTANT })).res.status).toBe(200);
     });

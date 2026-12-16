@@ -107,7 +107,7 @@ describe('POST /api-keys goes to users-api', () => {
         const api = usersApi();
         const { res } = await ask({ fetch: api.fetch, env: {} , headers: {} });
         expect(res.status).toBe(201);
-        const spent = await runWorker('/works', { buckets: { [`credits:${HARNESS_IP}`]: { counter: { count: 1000, date: today() } } } });
+        const spent = await runWorker('/works', { buckets: { [`credits:${HARNESS_IP}`]: { counter: { count: 1000, date: today(`credits:${HARNESS_IP}`) } } } });
         expect(spent.res.status).toBe(429);
     });
 
@@ -240,7 +240,7 @@ describe("one free day per person: an agent's key spends from its person's bucke
 
     it('is refused when the account spent its day on its own key', async () => {
         const { res } = await runWorker('/works?api_key=AGENTKEY', {
-            env: HD, buckets: { 'credits:user:user-g1': { counter: { count: 10000, date: today() } } },
+            env: HD, buckets: { 'credits:user:user-g1': { counter: { count: 10000, date: today('credits:user:user-g1') } } },
         });
         expect(res.status).toBe(429);
     });
@@ -252,7 +252,7 @@ describe('every keyless way out names the call', () => {
     });
 
     it('the keyless 429', async () => {
-        const { res } = await runWorker('/works', { buckets: { [`credits:${HARNESS_IP}`]: { counter: { count: 1000, date: today() } } } });
+        const { res } = await runWorker('/works', { buckets: { [`credits:${HARNESS_IP}`]: { counter: { count: 1000, date: today(`credits:${HARNESS_IP}`) } } } });
         expect((await res.json() as any).message).toContain(ASK_FOR_A_KEY);
     });
 

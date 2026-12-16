@@ -4,12 +4,14 @@
 import { vi } from 'vitest';
 import { RateLimiter } from './rateLimiter';
 import worker from './index';
+import { budgetDay, resetMinuteOf } from './dailyReset';
 
 export const HARNESS_IP = '203.0.113.7';
 export const HARNESS_UI_SECRET = 'test-ui-hmac-secret';
 export const HARNESS_ASSISTANT_TOKEN = 'test-verified-assistant-token-0123456789abcdef';
 export const DOUBLE7_TRUSTED_UI = 6;  // analytics.ts doubles[6]
-export const today = () => new Date().toISOString().split('T')[0];
+// The day a counter is dated: the UTC date, or a credits budget's own day when named (oxjob #3584; dailyReset.ts).
+export const today = (bucket?: string) => bucket ? budgetDay(resetMinuteOf(bucket), Date.now()) : new Date().toISOString().split('T')[0];
 
 // An in-memory DurableObjectState: enough storage for RateLimiter, nothing else.
 export function fakeState(initial: Record<string, unknown> = {}) {

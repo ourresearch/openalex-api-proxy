@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { parseState, matchEnforcement, enforceDailyLimit, _resetEnforcementForTests,
          ENFORCE_KEY_BLOCK_MESSAGE, ENFORCE_KEY_BUDGET_MESSAGE, ENFORCE_KEY_SEMANTIC_MESSAGE } from './enforcementList';
+import { resetClock, resetMinuteOf } from './dailyReset';
 import { sha256Hex } from './contactBudget';
 import { mintUiToken } from './uiToken';
 import { RateLimiter } from './rateLimiter';
@@ -118,7 +119,7 @@ describe('keyed entries on the API path', () => {
         const first = await runWorker('/works?search=x', { headers: key('farm-a'), env: e });
         expect(first.res.status).toBe(200);
         expect(first.checks.map(c => [c.bucket, c.dailyLimit])).toEqual([['credits:user:user-farm-a', 10_000], ['credits:enforce:shadow:grp', 10_000]]);
-        const spent = { 'credits:enforce:shadow:grp': { counter: { count: 10_000, date: today() } } };
+        const spent = { 'credits:enforce:shadow:grp': { counter: { count: 10_000, date: today('credits:enforce:shadow:grp') } } };
         expect((await runWorker('/works?search=x', { headers: key('farm-b'), env: e, buckets: spent })).res.status).toBe(200);
         expect(points.map(p => p.blobs)).toEqual([['grp', 'shared_budget', 'shadow', 'search', 'pass'], ['grp', 'shared_budget', 'shadow', 'search', 'refuse']]);
     });
@@ -128,10 +129,10 @@ describe('keyed entries on the API path', () => {
         const first = await runWorker('/works?search=x', { headers: key('farm-a'), env: e });
         expect(first.res.status).toBe(200);
         expect(first.checks.map(c => [c.bucket, c.dailyLimit])).toEqual([['credits:user:user-farm-a', 10_000], ['credits:enforce:grp', 10_000]]);
-        const spent = { 'credits:enforce:grp': { counter: { count: 10_000, date: today() } } };
+        const spent = { 'credits:enforce:grp': { counter: { count: 10_000, date: today('credits:enforce:grp') } } };
         const second = await runWorker('/works?search=x', { headers: key('farm-c'), env: e, buckets: spent });
         expect(second.res.status).toBe(429);
-        expect((await second.res.json() as { message: string }).message).toBe(ENFORCE_KEY_BUDGET_MESSAGE);
+        expect((await second.res.json() as { message: string }).message).toBe(ENFORCE_KEY_BUDGET_MESSAGE(resetClock(resetMinuteOf('credits:enforce:grp'))));
         expect(second.res.headers.get('Retry-After')).toBeTruthy();
         expect(points.map(p => p.blobs[4])).toEqual(['pass', 'refuse']);
     });
@@ -145,7 +146,7 @@ describe('keyed entries on the API path', () => {
         ] });
         const first = await runWorker('/works?search=x', { headers: key('farm-c'), env: e });
         expect(first.checks.map(c => c.bucket)).toEqual(['credits:user:user-farm-c', 'credits:enforce:grp']);
-        const spent = { 'credits:enforce:grp': { counter: { count: 10_000, date: today() } } };
+        const spent = { 'credits:enforce:grp': { counter: { count: 10_000, date: today('credits:enforce:grp') } } };
         expect((await runWorker('/works?search=x', { headers: key('farm-d'), env: e, buckets: spent })).res.status).toBe(429);
         expect(parseState({ mode: 'enforce', entries: [
             { id: 'bad', applies_to: 'free_keys', match: { account_shas: [a] }, action: 'shared_budget', expires: LATER, budget: 'no spaces' },
@@ -209,7 +210,7 @@ describe('keyed entries on the API path', () => {
         expect(ladder).toEqual([]);
         _resetEnforcementForTests();
         const budget = await env(await farm('enforce'));
-        const spent = { 'credits:enforce:grp': { counter: { count: 10_000, date: today() } } };
+        const spent = { 'credits:enforce:grp': { counter: { count: 10_000, date: today('credits:enforce:grp') } } };
         for (let i = 0; i < 2; i++) {  // the first refusal teaches this isolate the day is spent; then no token at all
             expect((await runWorker(SEM, { headers: key('farm-b'), env: { ...budget.env, ...health }, buckets: spent })).res.status).toBe(429);
         }

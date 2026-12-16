@@ -3,6 +3,7 @@
 // whole Worker.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { runWorker, today } from './testHarness';
+import { nextResetAt, resetMinuteOf, secondsUntilReset } from './dailyReset';
 
 vi.mock('pg', () => ({
     Client: class {
@@ -42,19 +43,23 @@ afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('/rate-limit reads the usage counter (oxjob #1548)', () => {
     it('reports real usage when the lookup works', async () => {
-        const buckets = { [BUCKET]: { counter: { count: 4_000, date: today() } } };
+        const buckets = { [BUCKET]: { counter: { count: 4_000, date: today(BUCKET) } } };
         const { res } = await runWorker('/rate-limit', { headers: KEY, env: HD, buckets });
         expect(res.status).toBe(200);
         const rl = (await res.json() as { rate_limit: Record<string, number> }).rate_limit;
         expect(rl).toMatchObject({ credits_used: 4_000, credits_remaining: 6_000, daily_used_usd: 0.4, daily_remaining_usd: 0.6 });
+        // the person's own reset time (oxjob #3584), not midnight UTC
+        const minute = resetMinuteOf(BUCKET);
+        expect(Date.parse(rl.resets_at as unknown as string)).toBe(nextResetAt(minute, Date.now()));
+        expect(Math.abs(rl.resets_in_seconds - secondsUntilReset(minute, Date.now()))).toBeLessThanOrEqual(1);
     });
 
     it('costs nothing: checking it leaves the day as it was', async () => {
-        const buckets = { [BUCKET]: { counter: { count: 4_000, date: today() } } };
+        const buckets = { [BUCKET]: { counter: { count: 4_000, date: today(BUCKET) } } };
         const limiters = new Map();
         for (let i = 0; i < 3; i++) await runWorker('/rate-limit', { headers: KEY, env: HD, buckets, limiters });
         const status = await limiters.get(BUCKET).fetch(new Request('http://internal/status', {
-            method: 'POST', body: JSON.stringify({ dailyLimit: 10_000 }),
+            method: 'POST', body: JSON.stringify({ dailyLimit: 10_000, resetMinute: resetMinuteOf(BUCKET) }),
         }));
         expect((await status.json() as { daily: { used: number } }).daily.used).toBe(4_000);
     });

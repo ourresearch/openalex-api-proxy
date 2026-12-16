@@ -65,7 +65,7 @@ describe('contact budget on the API path', () => {
 
     it("refuses once the address's day is spent, then refuses at the edge without touching any budget", async () => {
         const c = await contactBudgetFor(p('ana@lab.edu'), keyless);
-        const spentDay = { [c!.bucket]: { counter: { count: 10_000, date: today() } } };
+        const spentDay = { [c!.bucket]: { counter: { count: 10_000, date: today(c!.bucket) } } };
         const first = await runWorker(URL_, { buckets: spentDay, ip: '198.51.100.1' });
         expect(first.res.status).toBe(429);
         expect((await first.res.json() as { message: string }).message).toContain('mailto');

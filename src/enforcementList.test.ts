@@ -110,7 +110,7 @@ describe('enforcement list on the API path', () => {
         const first = await runWorker('/works?search=x', { headers: ua, env: e });
         expect(first.res.status).toBe(200);
         expect(first.checks.map(c => [c.bucket, c.dailyLimit])).toEqual([[`credits:${HARNESS_IP}`, 1000], ['credits:enforce:pool1', 2000]]);
-        const spent = { 'credits:enforce:pool1': { counter: { count: 2000, date: today() } } };
+        const spent = { 'credits:enforce:pool1': { counter: { count: 2000, date: today('credits:enforce:pool1') } } };
         const second = await runWorker('/works?search=x', { headers: ua, env: e, buckets: spent, ip: '198.51.100.3' });
         expect(second.res.status).toBe(429);
         expect(points.map(p => p.blobs[4])).toEqual(['pass', 'refuse']);
@@ -123,7 +123,7 @@ describe('enforcement list on the API path', () => {
         expect(free.checks.map(c => c.bucket)).toEqual([`credits:${HARNESS_IP}`]);
         expect(points.map(p => p.blobs)).toEqual([['pool1', 'shared_budget', 'enforce', 'singleton', 'pass']]);
         // A paid request still asks, learns the day is spent, and this isolate then refuses free lookups too (as before).
-        const spent = { 'credits:enforce:pool1': { counter: { count: 2000, date: today() } } };
+        const spent = { 'credits:enforce:pool1': { counter: { count: 2000, date: today('credits:enforce:pool1') } } };
         expect((await runWorker('/works?search=x', { headers: ua, env: e, buckets: spent, ip: '198.51.100.3' })).res.status).toBe(429);
         const after = await runWorker('/works/https://doi.org/10.1234/abc', { headers: ua, env: e, ip: '198.51.100.4' });
         expect(after.res.status).toBe(429);
@@ -155,7 +155,7 @@ describe('enforcement list on the API path', () => {
 
     it('shadow: a shared budget counts in its own bucket and only records the refusal', async () => {
         const { env: e, points } = await env(await budgetUa('shadow'));
-        const spent = { 'credits:enforce:shadow:pool1': { counter: { count: 2000, date: today() } } };
+        const spent = { 'credits:enforce:shadow:pool1': { counter: { count: 2000, date: today('credits:enforce:shadow:pool1') } } };
         const { res, checks } = await runWorker('/works?search=x', { headers: ua, env: e, buckets: spent });
         expect(res.status).toBe(200);
         expect(checks.map(c => c.bucket)).toContain('credits:enforce:shadow:pool1');

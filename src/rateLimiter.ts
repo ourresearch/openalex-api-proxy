@@ -2,6 +2,7 @@ import { splitCharge } from "./creditReconcile";
 import { reportError, withErrorReporting, Invocation, SentryEnv } from './sentry';
 import { checkSemanticGate, newSemanticGateState } from "./semanticGate";
 import { checkFirstDollar, FirstDollarState, FIRST_DOLLAR_CREDITS } from "./firstDollar";
+import { budgetDay, dayEndsAt } from "./dailyReset";
 
 interface TokenBucket {
     tokens: number;
@@ -26,6 +27,11 @@ interface OnetimeCounter {
 
 const PERSIST_INTERVAL_MS = 10000; // 10 seconds
 
+// Paths that never read the daily count, so never start a new day: the per-second gates and the prepaid writeback. The
+// rest are told the budget's reset minute (oxjob #3584; dailyReset.ts) and roll the day by it.
+const NO_DAY_PATHS = new Set(['/check-semantic', '/check-throttle', '/check-boolean', '/check-wide-or',
+    '/begin-writeback', '/restore-consumed', '/sync']);
+
 export class RateLimiter implements DurableObject {
     // Per-second tokens (memory only): one per key when the caller names one (rateKey: the keys of an org that share
     // one daily bucket keep their own per-second limit, oxjob #2471), else one for the whole object ('').
@@ -48,13 +54,13 @@ export class RateLimiter implements DurableObject {
     }
 
     private async loadFromStorage(): Promise<void> {
-        const today = new Date().toISOString().split('T')[0];
         try {
             const stored = await this.state.storage.get<{ count: number; date: string; fd?: number }>('counter');
             this.firstDollar.spent = stored?.fd ?? 0;  // never resets at midnight
+            // Kept as stored: the first request that reads the count rolls the day, by the minute it carries.
             this.dailyCounter = {
-                count: (stored?.date === today) ? stored.count : 0,
-                date: today,
+                count: stored?.count ?? 0,
+                date: stored?.date ?? '',
                 lastPersisted: Date.now(),
                 dirty: false
             };
@@ -165,14 +171,17 @@ export class RateLimiter implements DurableObject {
             rateKey?: string;          // whose per-second tokens to spend, when not the whole object's (oxjob #2471)
             firstDollarPace?: number;  // credits per 5 minutes while a new free account spends its first $1 (oxjob #1740)
             fix?: boolean;             // a Profile Doctor settlement (oxjob #2055): see /refund
+            resetMinute?: number;      // the budget's reset minute after 00:00 UTC (oxjob #3584); absent = midnight UTC
         }>();
         const { dailyLimit, perSecondLimit, credits = 1, onetimeBalance = 0 } = body;
 
         const now = Date.now();
-        const today = new Date().toISOString().split('T')[0];
+        const resetMinute = body.resetMinute ?? 0;
+        const today = budgetDay(resetMinute, now);
 
-        // Handle day rollover
-        if (this.dailyCounter!.date !== today) {
+        // Day rollover, forward only: an older label (a call without the minute while the switch deploys, or a count
+        // the UTC day dated later than the budget's own day) never resets a count.
+        if (!NO_DAY_PATHS.has(url.pathname) && today > this.dailyCounter!.date) {
             if (this.dailyCounter!.dirty) {
                 await this.persist();
             }
@@ -446,15 +455,12 @@ export class RateLimiter implements DurableObject {
             this.onetimeCounter!.lastPersisted = Date.now();
             fromOnetime = true;
         } else {
-            // Both pools exhausted
-            const tomorrow = new Date();
-            tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
-            tomorrow.setUTCHours(0, 0, 0, 0);
+            // Both pools exhausted: wait until this count's day ends
             return Response.json({
                 success: false,
                 remaining: Math.max(0, dailyRemaining),
                 onetimeRemaining: onetimeAvailable,
-                retryAfter: Math.ceil((tomorrow.getTime() - now) / 1000),
+                retryAfter: Math.ceil((dayEndsAt(resetMinute, this.dailyCounter!.date) - now) / 1000),
                 limitType: 'daily',
                 creditsRequired: credits
             });

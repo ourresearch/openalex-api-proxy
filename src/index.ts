@@ -27,6 +27,7 @@ import { isApiKeysPath, apiKeysHowResponse, readApiKeysBody, apiKeysFacts, apiKe
 import { wantsKeylessNotice, keylessNoticeFor, metaNoticeTransform } from "./keylessNotice";
 import { contactBudgetFor, contactSpent, markContactSpent, contactBudgetMessage, CONTACT_PER_SECOND, CONTACT_DAILY_CREDITS } from "./contactBudget";
 import { loadEnforcement, matchEnforcement, enforceBucket, enforceSpent, markEnforceSpent, enforceDailyLimit, enforceMessage } from "./enforcementList";
+import { resetMinuteOf, secondsUntilReset, nextResetAt, resetClock } from "./dailyReset";
 import { bucketSharesFor, perSecondLimitFor } from "./highRps";
 import { booleanSearchLimit, perSecondLimitsBody, RATE_LIMITS_DOCS, SEMANTIC_PER_SECOND, WIDE_OR_PER_SECOND } from "./perSecondLimits";
 import { setOriginKey } from "./originKey";
@@ -859,6 +860,8 @@ const handler = {
         // creditsBucket is set only for a key that validated (an invalid one on a changefiles listing was cleared above).
         const identifier = creditsBucket || (verifiedAssistant ? ip : networkOf(ip) ?? ip) || "anon";
         const rateLimitKey = verifiedAssistant ? `${scope}:verified-assistant:${identifier}` : `${scope}:${identifier}`;
+        // This budget's own reset time of day (oxjob #3584; dailyReset.ts), from its unsplit name.
+        const resetMinute = resetMinuteOf(rateLimitKey);
 
         // oxjob #521 follow-up: tiered per-second cap. Free/anonymous clients burst
         // far above sustainable rates during saved-search batches (peaks of 100-700/s
@@ -916,8 +919,10 @@ const handler = {
                 statusCode: status,
                 rateLimit: 0, rateLimitRemaining: 0, endpointType: classification.type, creditCost: 0,
             });
-            const resp = json(status, { error: status === 403 ? "Forbidden" : "Rate limit exceeded", message: enforceMessage(enforceHit!.entry, why) });
-            if (status === 429) resp.headers.set("Retry-After", String(semanticRetryAfter ?? getSecondsUntilMidnightUTC()));
+            const enforceMinute = resetMinuteOf(enforceBucket(enforceHit!));
+            const resp = json(status, { error: status === 403 ? "Forbidden" : "Rate limit exceeded",
+                message: enforceMessage(enforceHit!.entry, why, resetClock(enforceMinute)) });
+            if (status === 429) resp.headers.set("Retry-After", String(semanticRetryAfter ?? secondsUntilReset(enforceMinute, Date.now())));
             return resp;
         };
         // A block, or a shared budget already spent today, refuses here: before the semantic ladder and every other gate,
@@ -1171,8 +1176,9 @@ const handler = {
             resp.headers.set("Retry-After", String(Math.ceil(retryAfter)));
             return resp;
         };
+        const contactMinute = contact ? resetMinuteOf(contact.bucket) : 0;
         if (contact && contactSpent(contact.bucket, Date.now())) {
-            return contactRefusal(429, getSecondsUntilMidnightUTC(), contactBudgetMessage());
+            return contactRefusal(429, secondsUntilReset(contactMinute, Date.now()), contactBudgetMessage(resetClock(contactMinute)));
         }
 
         let rateLimitResult: {
@@ -1193,7 +1199,7 @@ const handler = {
         const rateKey = creditsBucket?.startsWith('org:') ? apiKey : undefined;
         const checkBody = () => JSON.stringify({
             dailyLimit: limit, perSecondLimit: Math.ceil(perSecondLimit / shares), credits: creditCost, onetimeBalance: onetimeCreditsBalance,
-            firstDollarPace: onetimeCreditsBalance > 0 ? 0 : firstDollarPace, rateKey,
+            firstDollarPace: onetimeCreditsBalance > 0 ? 0 : firstDollarPace, rateKey, resetMinute,
         });
         try {
             rateLimitResult = await limiter.fetch("http://internal/check", { method: "POST", body: checkBody() }).then(res => res.json());
@@ -1257,13 +1263,13 @@ const handler = {
                 // already have one and just didn't send it (oxjob #1245: a GUI
                 // "View in API" tab opened without a key while the user's battery
                 // icon showed 95% left).
-                message = `Insufficient budget. This request has no API key, so it counts against the free daily budget shared by everyone on your network's IP address, and that budget is used up ($${dailyRemainingUsd} remaining; resets at midnight UTC). Use your own key instead: add ?api_key=YOUR_KEY to the URL, or send it as an "Authorization: Bearer YOUR_KEY" header. Keys are free and have their own budget: https://help.openalex.org/api/authentication/ ${ASK_FOR_A_KEY}`;
+                message = `Insufficient budget. This request has no API key, so it counts against the free daily budget shared by everyone on your network's IP address, and that budget is used up ($${dailyRemainingUsd} remaining; resets at ${resetClock(resetMinute)}). Use your own key instead: add ?api_key=YOUR_KEY to the URL, or send it as an "Authorization: Bearer YOUR_KEY" header. Keys are free and have their own budget: https://help.openalex.org/api/authentication/ ${ASK_FOR_A_KEY}`;
             } else if (classification.type === 'query_text') {
-                message = `Insufficient budget. Writing a query from plain words costs what the language model costs (usually $0.02-0.05) and needs some budget left; you have $${dailyRemainingUsd} daily budget and $${prepaidRemainingUsd} prepaid balance remaining. Daily budget resets at midnight UTC. Add funds at https://openalex.org/pricing`;
+                message = `Insufficient budget. Writing a query from plain words costs what the language model costs (usually $0.02-0.05) and needs some budget left; you have $${dailyRemainingUsd} daily budget and $${prepaidRemainingUsd} prepaid balance remaining. Daily budget resets at ${resetClock(resetMinute)}. Add funds at https://openalex.org/pricing`;
             } else if (onetimeCreditsBalance > 0) {
-                message = `Insufficient budget. This request costs $${costUsd} but you have $${dailyRemainingUsd} daily budget and $${prepaidRemainingUsd} prepaid balance remaining. Daily budget resets at midnight UTC. Add funds at https://openalex.org/pricing`;
+                message = `Insufficient budget. This request costs $${costUsd} but you have $${dailyRemainingUsd} daily budget and $${prepaidRemainingUsd} prepaid balance remaining. Daily budget resets at ${resetClock(resetMinute)}. Add funds at https://openalex.org/pricing`;
             } else {
-                message = `Insufficient budget. This request costs $${costUsd} but you only have $${dailyRemainingUsd} remaining. Resets at midnight UTC. Need more? Add funds at https://openalex.org/pricing`;
+                message = `Insufficient budget. This request costs $${costUsd} but you only have $${dailyRemainingUsd} remaining. Resets at ${resetClock(resetMinute)}. Need more? Add funds at https://openalex.org/pricing`;
             }
 
             const errorResponse = new Response(JSON.stringify({
@@ -1296,7 +1302,7 @@ const handler = {
                     "X-RateLimit-Remaining": (rateLimitResult.remaining ?? 0).toString(),
                     "X-RateLimit-Onetime-Remaining": (rateLimitResult.onetimeRemaining ?? 0).toString(),
                     "X-RateLimit-Credits-Required": creditCost.toString(),
-                    "X-RateLimit-Reset": getSecondsUntilMidnightUTC().toString(),
+                    "X-RateLimit-Reset": secondsUntilReset(resetMinute, Date.now()).toString(),
                     ...Object.fromEntries(getCorsHeaders())
                 }
             });
@@ -1325,7 +1331,7 @@ const handler = {
         // to keep it, so `&limit=1` was charged without the origin ever being asked (oxjob #1762).
         const refundCharge = () => settleCredits(limiter, {
             charged: creditCost, actual: 0, dailyLimit: limit, onetimeBalance: onetimeCreditsBalance,
-            remaining: rateLimitResult.remaining ?? 0, onetimeRemaining: rateLimitResult.onetimeRemaining ?? 0,
+            remaining: rateLimitResult.remaining ?? 0, onetimeRemaining: rateLimitResult.onetimeRemaining ?? 0, resetMinute,
         });
 
         // The IP's budget allowed it; now the contact address's shared one (fails open, like the IP check).
@@ -1333,7 +1339,7 @@ const handler = {
             try {
                 const verdict = await env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(contact.bucket)).fetch("http://internal/check", {
                     method: "POST",
-                    body: JSON.stringify({ dailyLimit: contact.dailyLimit, perSecondLimit: CONTACT_PER_SECOND, credits: creditCost }),
+                    body: JSON.stringify({ dailyLimit: contact.dailyLimit, perSecondLimit: CONTACT_PER_SECOND, credits: creditCost, resetMinute: contactMinute }),
                 }).then(r => r.json() as Promise<{ success: boolean; retryAfter?: number; limitType?: string }>);
                 if (!verdict.success) {
                     if (verdict.limitType === 'per_second') {
@@ -1341,7 +1347,7 @@ const handler = {
                             `Rate limit exceeded: keyless requests naming this mailto address share ${CONTACT_PER_SECOND} requests per second across every network that sends them. Please slow down, or use a free API key: https://help.openalex.org/api/authentication/`);
                     }
                     markContactSpent(contact.bucket, Date.now());
-                    return contactRefusal(429, getSecondsUntilMidnightUTC(), contactBudgetMessage());
+                    return contactRefusal(429, secondsUntilReset(contactMinute, Date.now()), contactBudgetMessage(resetClock(contactMinute)));
                 }
             } catch (error) {
                 reportError(error, { site: "contact_budget_do" });
@@ -1362,7 +1368,8 @@ const handler = {
             try {
                 const verdict = await env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(bucket)).fetch("http://internal/check", {
                     method: "POST",
-                    body: JSON.stringify({ dailyLimit: enforceDailyLimit(enforceHit.entry), perSecondLimit: 1000, credits: creditCost }),
+                    body: JSON.stringify({ dailyLimit: enforceDailyLimit(enforceHit.entry), perSecondLimit: 1000, credits: creditCost,
+                        resetMinute: resetMinuteOf(bucket) }),
                 }).then(r => r.json() as Promise<{ success: boolean; limitType?: string }>);
                 const refuse = !verdict.success && verdict.limitType !== 'per_second';
                 if (refuse) markEnforceSpent(bucket, Date.now());
@@ -1454,14 +1461,14 @@ const handler = {
             if (isQueryText || isProfileFix) {
                 ({ remaining: adjustedRemaining, onetimeRemaining: adjustedOnetimeRemaining } = await settleCredits(limiter, {
                     charged: creditCost, actual: actualCost, dailyLimit: limit, onetimeBalance: onetimeCreditsBalance,
-                    remaining: adjustedRemaining, onetimeRemaining: adjustedOnetimeRemaining, fix: isProfileFix,
+                    remaining: adjustedRemaining, onetimeRemaining: adjustedOnetimeRemaining, fix: isProfileFix, resetMinute,
                 }));
             } else if (actualCost < creditCost) {
                 const refundAmount = creditCost - actualCost;
                 try {
                     const refundResult = await limiter.fetch("http://internal/refund", {
                         method: "POST",
-                        body: JSON.stringify({ dailyLimit: limit, credits: refundAmount, onetimeBalance: onetimeCreditsBalance })
+                        body: JSON.stringify({ dailyLimit: limit, credits: refundAmount, onetimeBalance: onetimeCreditsBalance, resetMinute })
                     }).then(res => res.json() as Promise<{ remaining: number; onetimeRemaining: number }>);
                     adjustedRemaining = refundResult.remaining;
                     adjustedOnetimeRemaining = refundResult.onetimeRemaining;
@@ -1485,7 +1492,7 @@ const handler = {
             newHeaders.set("X-RateLimit-Remaining", adjustedRemaining.toString());
             newHeaders.set("X-RateLimit-Onetime-Remaining", adjustedOnetimeRemaining.toString());
             newHeaders.set("X-RateLimit-Credits-Used", actualCost.toString());
-            newHeaders.set("X-RateLimit-Reset", getSecondsUntilMidnightUTC().toString());
+            newHeaders.set("X-RateLimit-Reset", secondsUntilReset(resetMinute, Date.now()).toString());
 
             const finalResponse = addCorsHeaders(new Response(contentResponse.body, {
                 status: contentResponse.status,
@@ -1778,7 +1785,7 @@ const handler = {
                 try {
                     await limiter.fetch("http://internal/refund", {
                         method: "POST",
-                        body: JSON.stringify({ dailyLimit: limit, credits: creditCost, onetimeBalance: onetimeCreditsBalance })
+                        body: JSON.stringify({ dailyLimit: limit, credits: creditCost, onetimeBalance: onetimeCreditsBalance, resetMinute })
                     });
                 } catch (refundError) {
                     console.error("Failed to refund credits after gateway timeout:", refundError);
@@ -1853,7 +1860,8 @@ const handler = {
             dailyLimit: limit,
             onetimeBalance: onetimeCreditsBalance,
             remaining: rateLimitResult.remaining ?? 0,
-            onetimeRemaining: rateLimitResult.onetimeRemaining ?? 0
+            onetimeRemaining: rateLimitResult.onetimeRemaining ?? 0,
+            resetMinute,
         });
 
         // Return response with rate limit headers
@@ -1869,7 +1877,7 @@ const handler = {
         newHeaders.set("X-RateLimit-Remaining", adjustedRemaining.toString());
         newHeaders.set("X-RateLimit-Onetime-Remaining", adjustedOnetimeRemaining.toString());
         newHeaders.set("X-RateLimit-Credits-Used", actualCost.toString());
-        newHeaders.set("X-RateLimit-Reset", getSecondsUntilMidnightUTC().toString());
+        newHeaders.set("X-RateLimit-Reset", secondsUntilReset(resetMinute, Date.now()).toString());
 
         // Surface the 1h listing TTL to clients/downstream too, overriding the
         // origin's 4h Cache-Control (zd#8865).
@@ -2351,21 +2359,6 @@ function json(status: number, data: unknown): Response {
     return new Response(JSON.stringify(data), { status, headers });
 }
 
-function getSecondsUntilMidnightUTC(): number {
-    const now = new Date();
-    const tomorrow = new Date(now);
-    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
-    tomorrow.setUTCHours(0, 0, 0, 0);
-    return Math.ceil((tomorrow.getTime() - now.getTime()) / 1000);
-}
-
-function getMidnightUTCISO(): string {
-    const tomorrow = new Date();
-    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
-    tomorrow.setUTCHours(0, 0, 0, 0);
-    return tomorrow.toISOString();
-}
-
 function maskApiKey(apiKey: string): string {
     if (apiKey.length <= 6) return '***';
     return apiKey.slice(0, 3) + '...' + apiKey.slice(-3);
@@ -2407,6 +2400,7 @@ async function handleRateLimitEndpoint(
     // Query the rate limiter DO for current status (without incrementing): the bucket the key spends from, its
     // person's (creditsBucketFor; oxjobs #1697, #1725).
     const rateLimitKey = `credits:${bucket || apiKey}`;
+    const resetMinute = resetMinuteOf(rateLimitKey);
     const id = env.RATE_LIMITER.idFromName(rateLimitKey);
     const limiter = env.RATE_LIMITER.get(id);
 
@@ -2420,7 +2414,7 @@ async function handleRateLimitEndpoint(
     try {
         const res = await limiter.fetch("http://internal/status", {
             method: "POST",
-            body: JSON.stringify({ dailyLimit: maxCreditsPerDay, onetimeBalance: onetimeCreditsBalance })
+            body: JSON.stringify({ dailyLimit: maxCreditsPerDay, onetimeBalance: onetimeCreditsBalance, resetMinute })
         });
         if (!res.ok) throw new Error(`rate limiter /status answered ${res.status}`);
         const status = await res.json() as {
@@ -2444,6 +2438,7 @@ async function handleRateLimitEndpoint(
         resp.headers.set("Retry-After", String(RATE_LIMIT_LOOKUP_RETRY_SECONDS));
         return resp;
     }
+    const now = Date.now();
     const searchCreditCost = isGrandfathered ? 1 : 10;
     const rerankSearchCreditCost = searchCreditCost + RERANK_CREDITS;  // rerank=true, oxjob #1521
 
@@ -2458,8 +2453,8 @@ async function handleRateLimitEndpoint(
             prepaid_balance_usd: creditsToUsd(onetimeCreditsBalance),
             prepaid_remaining_usd: creditsToUsd(onetimeRemaining),
             prepaid_expires_at: onetimeCreditsExpiresAt || null,
-            resets_at: getMidnightUTCISO(),
-            resets_in_seconds: getSecondsUntilMidnightUTC(),
+            resets_at: new Date(nextResetAt(resetMinute, now)).toISOString(),
+            resets_in_seconds: secondsUntilReset(resetMinute, now),
             per_second_limits: perSecond,
             endpoint_costs_usd: {
                 singleton: 0,

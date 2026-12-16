@@ -23,6 +23,7 @@
 
 import { sha256Hex, CONTACT_DAILY_CREDITS } from "./contactBudget";
 import { networkOf } from "./uiToken";
+import { nextResetAt, resetMinuteOf } from "./dailyReset";
 
 export type EnforceMode = "off" | "shadow" | "enforce";
 export interface EnforceMatch {
@@ -147,9 +148,10 @@ export function enforceDailyLimit(e: EnforceEntry): number {
 }
 
 /** What a refused caller is told. */
-export function enforceMessage(e: EnforceEntry, why: "block" | "budget" | "semantic"): string {
-    if (e.applies_to !== "free_keys") return why === "block" ? ENFORCE_BLOCK_MESSAGE : ENFORCE_BUDGET_MESSAGE;
-    return why === "block" ? ENFORCE_KEY_BLOCK_MESSAGE : why === "budget" ? ENFORCE_KEY_BUDGET_MESSAGE : ENFORCE_KEY_SEMANTIC_MESSAGE;
+/** `resetsAt`: the shared budget's reset time ("14:37 UTC"; dailyReset.ts). */
+export function enforceMessage(e: EnforceEntry, why: "block" | "budget" | "semantic", resetsAt: string): string {
+    if (e.applies_to !== "free_keys") return why === "block" ? ENFORCE_BLOCK_MESSAGE : ENFORCE_BUDGET_MESSAGE(resetsAt);
+    return why === "block" ? ENFORCE_KEY_BLOCK_MESSAGE : why === "budget" ? ENFORCE_KEY_BUDGET_MESSAGE(resetsAt) : ENFORCE_KEY_SEMANTIC_MESSAGE;
 }
 
 /** RateLimiter DO name for an entry's shared budget (and its semantic gate); shadow counts in its own bucket. */
@@ -157,7 +159,7 @@ export function enforceBucket(hit: EnforceHit): string {
     return `credits:enforce:${hit.mode === "shadow" ? "shadow:" : ""}${hit.entry.budget ?? hit.entry.id}`;
 }
 
-// Shared budgets spent for the day, per isolate: bucket -> epoch ms of the next midnight UTC.
+// Shared budgets spent for the day, per isolate: bucket -> epoch ms of the bucket's next reset (dailyReset.ts).
 const spent = new Map<string, number>();
 export function enforceSpent(bucket: string, nowMs: number): boolean {
     const until = spent.get(bucket);
@@ -168,13 +170,12 @@ export function enforceSpent(bucket: string, nowMs: number): boolean {
 }
 export function markEnforceSpent(bucket: string, nowMs: number): void {
     if (spent.size > 10_000) spent.clear();
-    const d = new Date(nowMs);
-    spent.set(bucket, Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1));
+    spent.set(bucket, nextResetAt(resetMinuteOf(bucket), nowMs));
 }
 export function _resetEnforcementForTests(): void { cached = null; spent.clear(); }
 
 export const ENFORCE_BLOCK_MESSAGE = "Keyless access for this client is paused: its requests come from many networks at once, which gets around the free per-network limit. Use a free API key, which has its own budget: https://help.openalex.org/api/authentication/ (if you think this is a mistake, write to support@openalex.org).";
-export const ENFORCE_BUDGET_MESSAGE = "Insufficient budget. Keyless requests from this client, across every network it uses, share one free daily budget, and it is used up (resets at midnight UTC). Use a free API key, which has its own budget: https://help.openalex.org/api/authentication/ (if you think this is a mistake, write to support@openalex.org).";
+export const ENFORCE_BUDGET_MESSAGE = (resetsAt: string) => `Insufficient budget. Keyless requests from this client, across every network it uses, share one free daily budget, and it is used up (resets at ${resetsAt}). Use a free API key, which has its own budget: https://help.openalex.org/api/authentication/ (if you think this is a mistake, write to support@openalex.org).`;
 export const ENFORCE_KEY_BLOCK_MESSAGE = "This key is paused: it is one of many free accounts used by one client, which gets around the rule of one free key per person or company. For more than one free key's daily budget, see the paid plans: https://openalex.org/pricing (if you think this is a mistake, write to support@openalex.org).";
-export const ENFORCE_KEY_BUDGET_MESSAGE = "Insufficient budget. This key is one of several free accounts used by one client, so they share one free daily budget, and it is used up (resets at midnight UTC). One person or company gets one free key; for more, see the paid plans: https://openalex.org/pricing (if you think this is a mistake, write to support@openalex.org).";
+export const ENFORCE_KEY_BUDGET_MESSAGE = (resetsAt: string) => `Insufficient budget. This key is one of several free accounts used by one client, so they share one free daily budget, and it is used up (resets at ${resetsAt}). One person or company gets one free key; for more, see the paid plans: https://openalex.org/pricing (if you think this is a mistake, write to support@openalex.org).`;
 export const ENFORCE_KEY_SEMANTIC_MESSAGE = "Rate limit exceeded. This key is one of several free accounts used by one client, so they share one semantic search a second. Please wait and try again; for more, see the paid plans: https://openalex.org/pricing (if you think this is a mistake, write to support@openalex.org).";

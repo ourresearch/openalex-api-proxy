@@ -33,7 +33,7 @@ describe('keyless budget per network (oxjob #1692)', () => {
     });
 
     it('a /64 whose budget is spent is refused on a fresh address; the next /64 is not', async () => {
-        const spent = { [`credits:${NET}`]: { counter: { count: 1000, date: today() } } };
+        const spent = { [`credits:${NET}`]: { counter: { count: 1000, date: today(`credits:${NET}`) } } };
         expect((await runWorker(SEARCH, { ip: V6_B, buckets: spent })).res.status).toBe(429);
         expect((await runWorker(SEARCH, { ip: V6_OTHER, buckets: spent })).res.status).toBe(200);
     });

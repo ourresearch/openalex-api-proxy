@@ -10,8 +10,10 @@
 // openalex.org addresses (the website and our own tools send them; spoofers of ui@openalex.org are just keyless).
 //
 // Cost: one extra Durable Object call per keyless request with a mailto that passed its IP's budget. Once an
-// address's day is spent, this isolate refuses it without any DO call until midnight UTC, so a pool's flood never
+// address's day is spent, this isolate refuses it without any DO call until its daily reset, so a pool's flood never
 // reaches the DO. The DO name holds a hash, never the address.
+
+import { nextResetAt, resetMinuteOf } from "./dailyReset";
 
 export const CONTACT_DAILY_CREDITS = 10_000;          // a free key's day
 export const CONTACT_PER_SECOND = 50;
@@ -52,7 +54,7 @@ export async function contactBudgetFor(searchParams: URLSearchParams, who: {
     return { bucket: `credits:contact:${await sha256Hex(addr)}`, dailyLimit: CONTACT_DAILY_CREDITS };
 }
 
-// Addresses whose day is spent, per isolate: bucket -> epoch ms of the next midnight UTC.
+// Addresses whose day is spent, per isolate: bucket -> epoch ms of the bucket's next reset (dailyReset.ts).
 const spent = new Map<string, number>();
 
 export function contactSpent(bucket: string, nowMs: number): boolean {
@@ -65,13 +67,12 @@ export function contactSpent(bucket: string, nowMs: number): boolean {
 
 export function markContactSpent(bucket: string, nowMs: number): void {
     if (spent.size > 10_000) spent.clear();  // shortcut: crude bound; a pool rotating addresses only costs DO calls
-    const d = new Date(nowMs);
-    spent.set(bucket, Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1));
+    spent.set(bucket, nextResetAt(resetMinuteOf(bucket), nowMs));
 }
 
 /** Test hook. */
 export function _resetContactSpent(): void { spent.clear(); }
 
-export function contactBudgetMessage(): string {
-    return "Insufficient budget. This request has no API key, and keyless requests naming this mailto address, from every network that sends it, have used its free daily budget ($1.00, the same as a free key; resets at midnight UTC). Get a free key with its own budget: https://help.openalex.org/api/authentication/ then add api_key=YOUR_KEY to your requests.";
+export function contactBudgetMessage(resetsAt: string): string {
+    return `Insufficient budget. This request has no API key, and keyless requests naming this mailto address, from every network that sends it, have used its free daily budget ($1.00, the same as a free key; resets at ${resetsAt}). Get a free key with its own budget: https://help.openalex.org/api/authentication/ then add api_key=YOUR_KEY to your requests.`;
 }

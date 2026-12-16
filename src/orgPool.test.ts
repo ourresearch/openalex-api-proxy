@@ -41,7 +41,7 @@ db.keys.set('nopool-a', orgRow({ org_id: 'org-Day', budget_key: 'org:org-Day' })
 const HD = { HYPERDRIVE: { connectionString: 'postgres://test' } };
 const key = (k: string) => ({ Authorization: `Bearer ${k}` });
 const daySpent = (bucket: string, onetime = 0) => ({
-    [bucket]: { counter: { count: 100_000, date: today() }, onetime: { consumed: onetime } },
+    [bucket]: { counter: { count: 100_000, date: today(bucket) }, onetime: { consumed: onetime } },
 });
 
 afterEach(() => { db.writes.length = 0; db.failConnect = false; db.lookedUp = false; });
@@ -106,7 +106,7 @@ describe('spend let through after the pool reads 0 is still billed this month', 
         db.failConnect = true;
         const limiters = new Map<string, RateLimiter>();
         await runWorker('/works', { headers: key('pool-flaky'), env: HD, limiters,
-            buckets: { 'credits:org:org-Flaky': { counter: { count: 100_000, date: today() }, onetime: { consumed: 9 } } } });
+            buckets: { 'credits:org:org-Flaky': { counter: { count: 100_000, date: today('credits:org:org-Flaky') }, onetime: { consumed: 9 } } } });
         expect(db.writes).toEqual([]);
         const status = await limiters.get('credits:org:org-Flaky')!.fetch(new Request('http://internal/status', {
             method: 'POST', body: JSON.stringify({ dailyLimit: 100_000, onetimeBalance: 50_000 }),

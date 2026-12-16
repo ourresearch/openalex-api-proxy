@@ -71,7 +71,7 @@ export function creditsRemainingForOrigin(remaining?: number, onetimeRemaining?:
  * prepaid one-time pool. The origin has already answered, so there's no limit test;
  * whatever fits in neither pool (only in a race, since the origin refuses plans that
  * don't fit X-Credits-Remaining) goes on the daily counter, which then reads as spent
- * until midnight UTC. Prepaid balance is never driven below zero.
+ * until the budget's daily reset. Prepaid balance is never driven below zero.
  */
 export function splitCharge(credits: number, dailyRemaining: number, onetimeAvailable: number): { daily: number; onetime: number } {
     const fromDaily = Math.min(credits, Math.max(0, dailyRemaining));
@@ -91,9 +91,10 @@ interface Limiter {
 export async function settleCredits(
     limiter: Limiter,
     opts: { charged: number; actual: number; dailyLimit: number; onetimeBalance: number; remaining: number; onetimeRemaining: number;
-            fix?: boolean },   // a Profile Doctor settlement: its refunds return prepaid credits even after a writeback (rateLimiter /refund)
+            fix?: boolean,     // a Profile Doctor settlement: its refunds return prepaid credits even after a writeback (rateLimiter /refund)
+            resetMinute?: number },  // the budget's reset minute (oxjob #3584; dailyReset.ts)
 ): Promise<{ remaining: number; onetimeRemaining: number }> {
-    const { charged, actual, dailyLimit, onetimeBalance, fix } = opts;
+    const { charged, actual, dailyLimit, onetimeBalance, fix, resetMinute } = opts;
     const unchanged = { remaining: opts.remaining, onetimeRemaining: opts.onetimeRemaining };
     const delta = actual - charged;
     if (delta === 0) return unchanged;
@@ -101,7 +102,7 @@ export async function settleCredits(
     try {
         const result = await limiter.fetch(`http://internal${path}`, {
             method: "POST",
-            body: JSON.stringify({ dailyLimit, credits: Math.abs(delta), onetimeBalance, ...(fix ? { fix: true } : {}) })
+            body: JSON.stringify({ dailyLimit, credits: Math.abs(delta), onetimeBalance, resetMinute, ...(fix ? { fix: true } : {}) })
         }).then(res => res.json() as Promise<{ remaining: number; onetimeRemaining: number }>);
         return { remaining: result.remaining, onetimeRemaining: result.onetimeRemaining };
     } catch (error) {
