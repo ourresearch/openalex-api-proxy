@@ -50,6 +50,7 @@ export async function runWorker(path: string, opts: RunOptions = {}) {
     const checks: { bucket: string; dailyLimit: number; perSecondLimit: number; rateKey?: string }[] = [];
     const rows: { blobs: string[]; doubles: number[] }[] = [];
     const pending: Promise<unknown>[] = [];
+    const missingMinute: string[] = [];  // thrown at the end: the Worker swallows errors on most of these calls
     async function limiterFor(name: string): Promise<RateLimiter> {
         if (!limiters.has(name)) {
             limiters.set(name, new RateLimiter(fakeState(opts.buckets?.[name]) as any));
@@ -70,6 +71,11 @@ export async function runWorker(path: string, opts: RunOptions = {}) {
                         const b = JSON.parse(String(init?.body));
                         checks.push({ bucket: name, dailyLimit: b.dailyLimit, perSecondLimit: b.perSecondLimit, rateKey: b.rateKey });
                     }
+                    // Every call that reads a credits budget's day carries that budget's own minute (oxjob #3584).
+                    if (name.startsWith('credits:') && /\/(check|status|refund|charge)$/.test(u)) {
+                        const minute = JSON.parse(String(init?.body)).resetMinute;
+                        if (minute !== resetMinuteOf(name.split('#')[0])) missingMinute.push(`${u} to ${name} (${minute})`);
+                    }
                     return (await limiterFor(name)).fetch(new Request(u, init));
                 },
             }),
@@ -85,5 +91,6 @@ export async function runWorker(path: string, opts: RunOptions = {}) {
     });
     const res = await worker.fetch(req, env as any, ctx as any);
     await Promise.all(pending);
+    if (missingMinute.length) throw new Error(`calls without the budget's reset minute: ${missingMinute.join('; ')}`);
     return { res, checks, rows };
 }
