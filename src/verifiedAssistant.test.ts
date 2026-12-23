@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mintUiToken } from './uiToken';
-import { isVerifiedAssistant, VERIFIED_ASSISTANT_HEADER } from './verifiedAssistant';
-import { runWorker as run, today, DOUBLE7_TRUSTED_UI, HARNESS_ASSISTANT_TOKEN as TOKEN, HARNESS_IP as IP,
+import { isAnthropicCloudCode, isVerifiedAssistant, VERIFIED_ASSISTANT_HEADER } from './verifiedAssistant';
+import { SearchHealthController, resetHealthCachesForTests } from './searchHealth';
+import { fakeState, runWorker as run, today, DOUBLE7_TRUSTED_UI, HARNESS_ASSISTANT_TOKEN as TOKEN, HARNESS_IP as IP,
     HARNESS_UI_SECRET as UI_SECRET } from './testHarness';
 
 // A keyed request looks its key up in Postgres. There is no database here, so checkApiKey fails open to a
@@ -124,5 +125,78 @@ describe('verified AI assistants on the API path (oxjob #1686)', () => {
     it('the ladder still sheds it while the secret is unset (feature off)', async () => {
         const { res } = await run(SEARCH, { headers: ASSISTANT, env: { FORCE_HEALTH_STATE: 'RED', VERIFIED_ASSISTANT_TOKEN: undefined } });
         expect(res.status).toBe(503);
+    });
+});
+
+const CLOUD_IP = '160.79.106.138';
+const FETCHER = 'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Claude-User/1.0; +claude-user@anthropic.com)';
+
+describe("code run in Anthropic's cloud (oxjob #1686, 23 Dec 2026)", () => {
+    afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); resetHealthCachesForTests(); });
+
+    it('is anything from the published range but the exact Claude-User fetcher', () => {
+        for (const ip of ['160.79.104.0', CLOUD_IP, '160.79.111.255']) expect(isAnthropicCloudCode(ip, 'curl/8.5.0')).toBe(true);
+        for (const ip of ['160.79.103.255', '160.79.112.0', '160.7.106.1', '2607:6bc0::1', IP, '', null]) expect(isAnthropicCloudCode(ip, 'curl/8.5.0')).toBe(false);
+        expect(isAnthropicCloudCode(CLOUD_IP, null)).toBe(true);
+        expect(isAnthropicCloudCode(CLOUD_IP, 'Claude-User (+claude-user@anthropic.com)')).toBe(true);
+        expect(isAnthropicCloudCode(CLOUD_IP, FETCHER)).toBe(false);
+    });
+
+    // A SEARCH_HEALTH namespace over one real controller; records each budget call's body.
+    function health() {
+        const dobj = new SearchHealthController(fakeState() as any, {} as any);
+        const bodies: unknown[] = [];
+        return { bodies, ns: { idFromName: (n: string) => n, get: () => ({ fetch: async (u: string, init?: RequestInit) => {
+            if (u.endsWith('/check-anon-budget')) bodies.push(JSON.parse(String(init?.body)));
+            return dobj.fetch(new Request(u, init));
+        } }) } };
+    }
+    const code = { ...ASSISTANT, 'User-Agent': 'python-urllib/3.13' };
+
+    it('RED pauses its works searches before any charge; the fetcher, lists and lookups go on', async () => {
+        const env = { FORCE_HEALTH_STATE: 'RED' };
+        const { res, checks, rows } = await run(SEARCH, { ip: CLOUD_IP, headers: code, env });
+        expect(res.status).toBe(503);
+        expect(res.headers.get('Retry-After')).toBe('60');
+        expect(checks).toEqual([]);
+        expect(rows[0].blobs[4]).toBe('anon-search-ladder');
+        expect(rows[0].doubles[DOUBLE8_VERIFIED_ASSISTANT]).toBe(1);
+        expect((await run(SEARCH, { ip: CLOUD_IP, headers: { ...ASSISTANT, 'User-Agent': FETCHER }, env })).res.status).toBe(200);
+        expect((await run('/works?filter=publication_year:2020', { ip: CLOUD_IP, headers: code, env })).res.status).toBe(200);
+        expect((await run('/works/W2741809807', { ip: CLOUD_IP, headers: code, env })).res.status).toBe(200);
+    });
+
+    it('GREEN: no limit, and its $500 budget as before', async () => {
+        const { res, checks } = await run(SEARCH, { ip: CLOUD_IP, headers: code });
+        expect(res.status).toBe(200);
+        expect(checks).toEqual([{ bucket: `credits:verified-assistant:${CLOUD_IP}`, dailyLimit: 5_000_000, perSecondLimit: 50 }]);
+    });
+
+    it('ORANGE: 20/s in a pool of its own, and other keyless callers keep their 20/s', async () => {
+        const now = Date.now();
+        vi.spyOn(Date, 'now').mockReturnValue(now);   // no refill between calls
+        const { ns, bodies } = health();
+        const env = { FORCE_HEALTH_STATE: 'ORANGE', SEARCH_HEALTH: ns };
+        const statuses = async (opts: object, n: number) => {
+            const out: number[] = [];
+            for (let i = 0; i < n; i++) {
+                const { res } = await run(SEARCH, { ...opts, env });
+                out.push(res.status);
+                if (res.status === 429) expect(Number(res.headers.get('Retry-After'))).toBeGreaterThanOrEqual(30);
+            }
+            return out;
+        };
+        const cloud = await statuses({ ip: CLOUD_IP, headers: code }, 25);
+        expect(cloud).toEqual([...Array(20).fill(200), ...Array(5).fill(429)]);
+        expect(bodies[0]).toEqual({ force: 'ORANGE', pool: 'cloud-code' });
+        const others = await statuses({}, 25);
+        expect(others).toEqual([...Array(20).fill(200), ...Array(5).fill(429)]);
+        expect(bodies[25]).toEqual({ force: 'ORANGE' });
+    });
+
+    it('a key takes it out of the pool', async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => {}); // the fail-open DB lookup logs
+        const { res } = await run(SEARCH, { ip: CLOUD_IP, headers: { ...code, Authorization: 'Bearer test-key-123' }, env: { FORCE_HEALTH_STATE: 'RED' } });
+        expect(res.status).toBe(200);
     });
 });

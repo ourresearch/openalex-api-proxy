@@ -189,6 +189,10 @@ export const BUCKET_REFILL: Record<HealthLevel, number> = {
     3: 0,        // RED: off
 };
 
+// Code run in Anthropic's cloud (verifiedAssistant.ts isAnthropicCloudCode, oxjob #1686) draws from a second bucket at
+// the same rates, so it neither takes other keyless callers' places nor loses its own to them.
+export type AnonPool = 'keyless' | 'cloud-code';
+
 export interface AnonBucket {
     tokens: number;
     lastRefill: number;
@@ -319,7 +323,9 @@ export class SearchHealthController implements DurableObject {
     private transitions: TransitionRecord[] = [];
     // In-memory only: the bucket matters only while unhealthy, and a DO restart
     // refilling it costs at most 1 second of allowance.
-    private anonBucket: AnonBucket = { tokens: 0, lastRefill: 0 };
+    private anonBuckets: Record<AnonPool, AnonBucket> = {
+        'keyless': { tokens: 0, lastRefill: 0 }, 'cloud-code': { tokens: 0, lastRefill: 0 },
+    };
     // v3.4 backoff state: when we last left ORANGE/RED, and how many times in a
     // row we've re-entered within RECLAMP_WINDOW_MS (drives effectiveDwellMs).
     private lastUnhealthyExit = 0;
@@ -410,18 +416,21 @@ export class SearchHealthController implements DurableObject {
 
         // Phase 1: the enforcement check. Called by the Worker for keyless
         // non-GUI works search (the healthy fast path skips this entirely).
+        // Optional {pool} names the bucket (default: the keyless one everyone shares).
         // Optional {force} applies a manually-pinned level (FORCE_HEALTH_STATE)
         // while still using the shared bucket for token accounting.
         if (url.pathname === '/check-anon-budget' && request.method === 'POST') {
             let force: HealthLevel | null = null;
+            let pool: AnonPool = 'keyless';
             try {
-                const body = await request.json<{ force?: string }>();
+                const body = await request.json<{ force?: string; pool?: string }>();
+                if (body.pool === 'cloud-code') pool = 'cloud-code';
                 const idx = LEVEL_NAMES.indexOf((body.force || '') as (typeof LEVEL_NAMES)[number]);
                 if (idx > 0) force = idx as HealthLevel; // GREEN-force short-circuits Worker-side
             } catch { /* no body → no force */ }
             await this.rollBuckets(now);
             const level = force ?? this.level;
-            const verdict = checkBudget(level, this.anonBucket, now, this.profile.refill);
+            const verdict = checkBudget(level, this.anonBuckets[pool], now, this.profile.refill);
             // Shape Retry-After for denials (review finding: the raw bucket math
             // yields 1s for any rate ≥ 1, which synchronizes the whole denied
             // class into 1-second retry waves against this single DO). Jittered,
@@ -802,8 +811,8 @@ type HealthEnv = { SEARCH_HEALTH: DurableObjectNamespace; FORCE_HEALTH_STATE?: s
 //   pinned YELLOW/ORANGE → deny (honor the operator's protective intent);
 //   fresh ORANGE/RED → 503 (fail closed exactly when it matters);
 //   unknown/stale/healthy → allow + console.error (availability, visibly).
-export async function checkAnonSearchBudget(env: HealthEnv, ctx: ExecutionContext): Promise<BudgetVerdict> {
-    return checkTrackBudget(SEARCH_TRACK, env, ctx);
+export async function checkAnonSearchBudget(env: HealthEnv, ctx: ExecutionContext, pool: AnonPool = 'keyless'): Promise<BudgetVerdict> {
+    return checkTrackBudget(SEARCH_TRACK, env, ctx, pool);
 }
 
 // The same check on the semantic ladder (oxjob #1433), for free and anonymous semantic searches only; the caller
@@ -812,7 +821,7 @@ export async function checkSemanticBudget(env: HealthEnv, ctx: ExecutionContext)
     return checkTrackBudget(SEMANTIC_TRACK, env, ctx);
 }
 
-async function checkTrackBudget(track: Track, env: HealthEnv, ctx: ExecutionContext): Promise<BudgetVerdict> {
+async function checkTrackBudget(track: Track, env: HealthEnv, ctx: ExecutionContext, pool: AnonPool = 'keyless'): Promise<BudgetVerdict> {
     const forced = parseForceState(env[track.forceVar]);
     if (forced === 0) return { ok: true, state: 'GREEN (forced)' };
     if (forced === 3) return { ok: false, state: 'RED (forced)', statusCode: 503, retryAfter: 60 };
@@ -836,7 +845,7 @@ async function checkTrackBudget(track: Track, env: HealthEnv, ctx: ExecutionCont
         const resp = await stub.fetch('http://internal/check-anon-budget', {
             method: 'POST',
             headers: track.headers,
-            body: JSON.stringify(forceParam ? { force: forceParam } : {}),
+            body: JSON.stringify({ ...(forceParam ? { force: forceParam } : {}), ...(pool !== 'keyless' ? { pool } : {}) }),
             signal: AbortSignal.timeout(BUDGET_FETCH_TIMEOUT_MS),
         });
         const j = await resp.json<{ ok: boolean; retryAfter?: number; state: string }>();

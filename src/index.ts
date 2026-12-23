@@ -16,7 +16,7 @@ import { firstDollarMessage, firstDollarPaceFor } from "./firstDollar";
 import { isChangefilesBrowsePath, isChangefileDownloadPath, isSnapshotCredentialsPath } from "./changefilesPaths";
 import { normalizePath, trimTrailingSlashes } from "./paths";
 import { mintUiToken, networkOf, verifyUiToken, verifyTurnstile } from "./uiToken";
-import { isVerifiedAssistant, VERIFIED_ASSISTANT_HEADER, VERIFIED_ASSISTANT_CREDITS_PER_DAY } from "./verifiedAssistant";
+import { isAnthropicCloudCode, isVerifiedAssistant, VERIFIED_ASSISTANT_HEADER, VERIFIED_ASSISTANT_CREDITS_PER_DAY } from "./verifiedAssistant";
 import {
     SearchHealthController, observeSearchHealth, checkAnonSearchBudget, checkSemanticBudget, cachedHealthLevel,
     GLOBAL_HEALTH_DO_NAME, SEMANTIC_HEALTH_DO_NAME, PROFILE_HEADER,
@@ -808,14 +808,17 @@ const handler = {
         // is carved out, and so are verified AI assistants (oxjob #1686): each of their searches is a
         // person asking claude.ai or ChatGPT, and they already spend a budget of their own (about
         // 0.5% of what the ladder sheds on a bad day, so the carve-out costs the cluster nothing).
+        // Not code run in Anthropic's cloud, which has the same budget but reached 25% of ES time on
+        // 23 Dec 2026: it is rationed in a pool of its own, at the same rates.
         // Scope: /works search only — the recurring saturation driver. Search on
         // other entities (/authors, /sources, …) is not gated by the ladder.
         // Runs BEFORE the credits DO, so rejected requests are edge-cheap and
         // never charged. Untouched: keyed clients, the GUI, autocomplete (cheap
         // 'list'), singleton/list, semantic (already 1/s capped).
         // Any spelling of /works (/entities/works, /v2/works) is a works search (oxjob #1886).
-        if (!apiKey && !trustedUi && !verifiedAssistant && classification.type === 'search' && entityFamily(normalizedPath)?.family === "works") {
-            const verdict = await checkAnonSearchBudget(env, ctx);
+        const cloudCode = verifiedAssistant && isAnthropicCloudCode(req.headers.get("CF-Connecting-IP"), req.headers.get("User-Agent"));
+        if (!apiKey && !trustedUi && (!verifiedAssistant || cloudCode) && classification.type === 'search' && entityFamily(normalizedPath)?.family === "works") {
+            const verdict = await checkAnonSearchBudget(env, ctx, cloudCode ? 'cloud-code' : 'keyless');
             if (!verdict.ok) {
                 const statusCode = verdict.statusCode ?? 503;
                 const retryAfter = verdict.retryAfter ?? 60;
