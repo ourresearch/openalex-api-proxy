@@ -29,7 +29,7 @@ const answers = (status = 200, cost: string | null = '10') => async () =>
 
 async function check(opts: {
     path?: string; key?: string | null; method?: string; body?: string; accounts?: string;
-    checker?: (r: Request) => Promise<Response>; headers?: Record<string, string>;
+    checker?: (r: Request) => Promise<Response>; headers?: Record<string, string>; health?: string;
     buckets?: Record<string, Record<string, unknown>>; limiters?: Map<string, any>; bound?: boolean;
 } = {}) {
     const seen: Request[] = [];
@@ -42,6 +42,7 @@ async function check(opts: {
         headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}), ...opts.headers },
         env: {
             ...HD, REFERENCE_CHECK_ACCOUNTS: opts.accounts ?? '*',
+            ...(opts.health ? { FORCE_HEALTH_STATE: opts.health } : {}),
             ...(opts.bound === false ? {} : { REFERENCE_CHECKER: { fetch: async (r: Request) => { seen.push(r); return checker(r); } } }),
         },
         buckets: opts.buckets, limiters: opts.limiters,
@@ -121,6 +122,22 @@ describe('who gets in', () => {
         const [here, elsewhere] = [await check({ method: 'OPTIONS' }), await check({ method: 'OPTIONS', path: '/works' })];
         expect([here.res.status, [...here.res.headers]]).toEqual([204, [...elsewhere.res.headers]]);
         expect(here.seen).toEqual([]);
+    });
+
+    it.each(['ORANGE', 'RED'])('search health at %s: a free 503 before the Worker or any hold', async (health) => {
+        const { res, seen, checks } = await check({ health });
+        expect(res.status).toBe(503);
+        expect(res.headers.get('Retry-After')).toBe('300');
+        expect((await res.json() as any).reason).toBe('search_overloaded');
+        expect([seen, checks]).toEqual([[], []]);
+    });
+
+    it.each(['GREEN', 'YELLOW'])('search health at %s lets it through', async (health) => {
+        expect((await check({ health })).res.status).toBe(200);
+    });
+
+    it('a key without access learns nothing from search health', async () => {
+        expect((await check({ health: 'RED', accounts: '' })).res.status).toBe(403);
     });
 
     it('a spent budget: 429 before the Worker', async () => {

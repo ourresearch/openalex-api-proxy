@@ -826,6 +826,23 @@ const handler = {
                     message: "The reference check is in testing and not open yet. Nothing was charged.",
                 });
             }
+            // It runs title searches for the caller, so it stops while search is struggling: ORANGE or RED, which last at
+            // least five minutes (searchHealth.ts).
+            if (cachedHealthLevel(env) >= 2) {
+                logAnalytics({
+                    ctx, env, apiKey, req, url, scope: 'reference_check',
+                    responseTime: Date.now() - startTime,
+                    statusCode: 503, rateLimit: 0, rateLimitRemaining: 0,
+                    endpointType: classification.type, creditCost: 0,
+                });
+                const resp = json(503, {
+                    error: "Service unavailable",
+                    message: "OpenAlex search is under heavy load, so references can't be checked right now. Nothing was charged. Try again in a few minutes.",
+                    reason: "search_overloaded",
+                });
+                resp.headers.set("Retry-After", "300");
+                return resp;
+            }
         }
 
         // ANON-SEARCH LADDER enforcement (oxjob #521 WS-3 Phase 1; see the
