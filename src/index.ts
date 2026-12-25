@@ -7,7 +7,7 @@ import { RateLimiter } from "./rateLimiter";
 import { actualCreditCost, originPrice, creditsRemainingForOrigin, settleCredits, profileFixCredits, ORIGIN_COST_HEADER, ORIGIN_REFUND_HEADER, CREDITS_REMAINING_HEADER, GRANDFATHERED_HEADER, WEBSITE_HEADER, RERANK_SHED_HEADER, RERANK_CREDITS_HEADER } from "./creditReconcile";
 import { logAnalytics, markRerankShed, setRequestPerson, shouldSampleEsTook } from "./analytics";
 import { classifyEndpoint, entityFamily, isEntitySearch, countBooleanOperators, countWideOrTerms, WIDE_OR_MAX_TERMS, EndpointClassification, isRerank, bodyAsksRerank, rerankCredits, RERANK_CREDITS, queryTextAllowed, queryWriterRequest } from "./endpointClassifier";
-import { referenceCheckRequest, referenceCheckCredits, referenceCheckIntervalMs, referenceCheckPaceMessage } from "./referenceCheck";
+import { referenceCheckMethodRefusal, referenceCheckRequest, referenceCheckCredits, referenceCheckIntervalMs, referenceCheckPaceMessage } from "./referenceCheck";
 import { f1Reason, f1Message } from "./f1Validation";
 import { checkSearchVolume, searchVolumeMessage } from "./searchVolumeGate";
 import { isKeylessCursorPage, KEYLESS_CURSOR_ERROR } from "./cursorGate";
@@ -207,6 +207,10 @@ const handler = {
         if (isApiKeysPath(new URL(req.url).pathname)) {
             return addCorsHeaders(await apiKeysRoute(req, env, ctx, startTime));
         }
+
+        // Only a POST checks references (oxjob #3401): any other method is answered here, free, before the key check.
+        const wrongMethod = referenceCheckMethodRefusal(req);
+        if (wrongMethod) return addCorsHeaders(wrongMethod);
 
         if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "POST") {
             return addCorsHeaders(new Response("Method Not Allowed", { status: 405 }));
@@ -808,8 +812,8 @@ const handler = {
             });
         }
 
-        // The same two gates for POST /references/check (oxjob #3401). Other methods go on to the Worker's free 405.
-        if (classification.type === 'reference_check' && req.method === "POST") {
+        // The same two gates for POST /references/check (oxjob #3401), the only method that gets this far.
+        if (classification.type === 'reference_check') {
             if (!hasValidApiKey) {
                 return json(401, {
                     error: "API key required",
@@ -1184,7 +1188,7 @@ const handler = {
         }
 
         // Pace the reference check per account (oxjob #3401; see REFERENCES_PER_SECOND in referenceCheck.ts).
-        if (classification.type === 'reference_check' && req.method === "POST") {
+        if (classification.type === 'reference_check') {
             try {
                 const paceCheck = await limiter.fetch("http://internal/check-references", {
                     method: "POST",

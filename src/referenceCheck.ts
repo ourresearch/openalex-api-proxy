@@ -3,6 +3,7 @@
 // X-Credits-Cost it reports, like /query/text.
 import { QUERY_WRITER_USER_HEADER, QUERY_WRITER_ORG_HEADER } from "./endpointClassifier";
 import { CREDITS_REMAINING_HEADER, actualCreditCost } from "./creditReconcile";
+import { normalizePath } from "./paths";
 import { RATE_LIMITS_DOCS } from "./perSecondLimits";
 
 /**
@@ -13,6 +14,15 @@ import { RATE_LIMITS_DOCS } from "./perSecondLimits";
 export const REFERENCES_PER_SECOND = 20;
 /** The checker's own limit on one call. */
 const MAX_REFERENCES = 100;
+
+/** The 405 for any method but POST on /references/check; null for every other request. */
+export function referenceCheckMethodRefusal(req: Request): Response | null {
+    if (req.method === "POST" || normalizePath(new URL(req.url).pathname) !== "references/check") return null;
+    return new Response(JSON.stringify({
+        error: "Method Not Allowed",
+        message: 'Send a POST to /references/check, with a JSON body such as {"references": ["Piwowar H, et al. The state of OA. PeerJ 2018;6:e4375."]}.',
+    }), { status: 405, headers: { "Content-Type": "application/json", Allow: "POST" } });
+}
 
 /** How long a call holds the account's next one, from its POST body's list of references. */
 export function referenceCheckIntervalMs(postBody: unknown): number {
@@ -28,7 +38,7 @@ export function referenceCheckPaceMessage(retryAfter: number): string {
 }
 
 /**
- * The request the reference checker gets: the caller's method and body, the key's account ids, and what the caller can
+ * The request the reference checker gets: the caller's body, the key's account ids, and what the caller can
  * spend. Everything else the caller sent is dropped, so its key (a header or a URL parameter) never leaves the proxy: the
  * checker's own searches run on our service key, or the caller would pay for them twice.
  */

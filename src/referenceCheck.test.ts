@@ -105,11 +105,22 @@ describe('who gets in', () => {
         expect(res.status).toBe(200);
     });
 
-    it.each([null, 'USERKEY1'])("GET (key %s) gets the Worker's 405, free, even while the allowlist is empty", async (key) => {
-        const { res, seen } = await check({ method: 'GET', key, accounts: '', checker: answers(405, '0') });
-        expect(res.status).toBe(405);
-        expect(seen[0].method).toBe('GET');
-        expect(used(res)).toBe('0');
+    it.each(['GET', 'HEAD', 'PUT', 'PATCH', 'DELETE'])('%s: a free 405 from the proxy, with or without a key', async (method) => {
+        for (const key of [null, 'USERKEY1']) {
+            for (const path of [PATH, '/References/Check/']) {
+                const { res, seen, checks } = await check({ method, key, path, accounts: '' });
+                expect([res.status, res.headers.get('Allow'), res.headers.get('Access-Control-Allow-Origin')]).toEqual([405, 'POST', '*']);
+                if (method !== 'HEAD') expect(await res.json()).toEqual({ error: 'Method Not Allowed', message: expect.stringContaining('POST') });
+                expect([seen, checks]).toEqual([[], []]);
+            }
+        }
+        expect((await check({ method, path: '/references' })).res.headers.get('Allow')).toBeNull();
+    });
+
+    it('OPTIONS is answered like on every other path', async () => {
+        const [here, elsewhere] = [await check({ method: 'OPTIONS' }), await check({ method: 'OPTIONS', path: '/works' })];
+        expect([here.res.status, [...here.res.headers]]).toEqual([204, [...elsewhere.res.headers]]);
+        expect(here.seen).toEqual([]);
     });
 
     it('a spent budget: 429 before the Worker', async () => {
@@ -186,7 +197,8 @@ describe('what the caller pays', () => {
         const advance = clock();
         const limiters = new Map();
         const buckets = spent('user-asker', 9000);
-        await check({ limiters, buckets, method: 'GET', checker: answers(405, '0') });  // load the bucket
+        await check({ limiters, buckets, checker: answers(200, '0'), body: list(1) });  // load the bucket
+        advance(5000);
         let firstIn = () => {}, bothIn = () => {};
         const firstReached = new Promise<void>((r) => { firstIn = r; });
         const bothReached = new Promise<void>((r) => { bothIn = r; });
@@ -252,14 +264,11 @@ describe('the pace: about 20 references a second per account', () => {
         expect((await check({ limiters })).res.status).toBe(200);
     });
 
-    it('another account is not held, nor is a GET', async () => {
+    it('another account is not held', async () => {
         clock();
         const limiters = new Map();
         await check({ limiters, body: list(100) });
         expect((await check({ limiters, key: 'ORGKEY1' })).res.status).toBe(200);
-        for (let i = 0; i < 2; i++) {
-            expect((await check({ limiters, method: 'GET', checker: answers(405, '0') })).res.status).toBe(405);
-        }
     });
 
     it('keeps a clock of its own', async () => {

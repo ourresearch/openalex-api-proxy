@@ -306,7 +306,7 @@ export function classifyEndpoint(
         return { type: 'query_text', creditCost: QUERY_TEXT_ENTRY_CREDITS };
     }
 
-    // Reference checking (oxjob #3401). Only a POST checks anything; the Worker answers other methods with a free 405.
+    // Reference checking (oxjob #3401). Only a POST checks anything; other methods get a free 405 (referenceCheck.ts).
     if (normalized === 'references/check') {
         return { type: 'reference_check', creditCost: opts.method?.toUpperCase() === 'POST' ? REFERENCE_CHECK_ENTRY_CREDITS : 0 };
     }
