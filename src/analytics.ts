@@ -1,5 +1,6 @@
 import { isVerifiedAssistant, VERIFIED_ASSISTANT_HEADER } from "./verifiedAssistant";
 import { errorText, reportError } from './sentry';
+import { privatePath } from './privateRequest';
 
 function hashIpToBucket(ip: string): number {
     let hash = 0;
@@ -91,6 +92,7 @@ export function logAnalytics(params: {
     // body-read never blocks the user response.
     responseForEsTook?: Response | null;
 }): void {
+    const loggedPath = privatePath(params.req, params.url) ?? params.url.pathname + params.url.search;
     params.ctx.waitUntil(
         (async () => {
             try {
@@ -126,7 +128,7 @@ export function logAnalytics(params: {
                     blobs: [
                         params.apiKey || '',                                      // blob1: API key (empty for anonymous)
                         params.req.headers.get('CF-Connecting-IP') || 'unknown',  // blob2: IP address
-                        params.url.pathname + params.url.search,                  // blob3: full URL path
+                        loggedPath,                                               // blob3: full URL path (no values for a private request, oxjob #3401)
                         params.req.method,                                         // blob4: HTTP method
                         params.scope,                                              // blob5: scope
                         params.req.headers.get('User-Agent') || '',               // blob6: user agent
@@ -162,7 +164,7 @@ export function logAnalytics(params: {
                     sampleRate: 0.01,
                     extra: {
                         index_bytes: bytes(`${params.apiKey || 'anon_0'}_${params.statusCode}`),
-                        url_bytes: bytes(params.url.pathname + params.url.search),
+                        url_bytes: bytes(loggedPath),
                         user_agent_bytes: bytes(params.req.headers.get('User-Agent') || ''),
                         referer_bytes: bytes(params.req.headers.get('Referer') || ''),
                         status: params.statusCode,

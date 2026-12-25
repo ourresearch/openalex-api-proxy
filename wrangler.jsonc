@@ -15,6 +15,8 @@
 		// Gate for POST /references/check (oxjob #3401): same rules as QUERY_TEXT_ACCOUNTS. Two accounts of ours
 		// while it is tested: an admin's, and a plain free one to check what a call is charged.
 		"REFERENCE_CHECK_ACCOUNTS": "user-TSamuHxDbnhn,user-4jkBZiWYK4YX",
+		// Who may send POST /private-request (oxjob #3401; src/privateRequest.ts): the reference checker's service account.
+		"PRIVATE_REQUEST_ACCOUNTS": "user-hK6BwysX5Wvi",
 		// Per-second cap override (oxjob #1689): user or org ids, comma-separated, whose keys get their own per-second cap
 		// instead of the 50/30/10 tiers: `id` = 500/s, `id:rps` = that (at most 1000). For openalex.org's server-rendering
 		// key. Daily credits are unchanged; malformed entries are skipped. Set it here, not in the dashboard: a deploy

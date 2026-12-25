@@ -23,6 +23,7 @@ import {
     GLOBAL_HEALTH_DO_NAME, SEMANTIC_HEALTH_DO_NAME, PROFILE_HEADER,
 } from "./searchHealth";
 import { reportError, withErrorReporting, SentryEnv } from "./sentry";
+import { isPrivateRequest, privatePath, privateRequestOf, unwrapPrivateRequest } from "./privateRequest";
 import { isApiRootRequest, apiRootResponse } from "./apiRoot";
 import { isApiKeysPath, apiKeysHowResponse, readApiKeysBody, apiKeysFacts, apiKeysRequest, ASK_FOR_A_KEY, UNKNOWN_KEY_MESSAGE, KEY_NOT_ACTIVATED_MESSAGE, API_KEYS_ENFORCED_MESSAGE, API_KEY_ASKS_PER_NETWORK_PER_DAY, API_KEY_ASKS_REFUSED_MESSAGE } from "./apiKeys";
 import { wantsKeylessNotice, keylessNoticeFor, metaNoticeTransform } from "./keylessNotice";
@@ -49,6 +50,7 @@ export interface Env extends SentryEnv {
     QUERY_TEXT_ACCOUNTS?: string; // user/org ids allowed to call /query/text (comma-separated); `*` = every valid key; empty = nobody
     REFERENCE_CHECKER?: Fetcher;   // Service binding to openalex-reference-checker: POST /references/check (oxjob #3401)
     REFERENCE_CHECK_ACCOUNTS?: string; // who may call it, same rules as QUERY_TEXT_ACCOUNTS
+    PRIVATE_REQUEST_ACCOUNTS?: string; // who may use POST /private-request, same rules (oxjob #3401; privateRequest.ts)
     HIGH_RPS_ACCOUNTS?: string;   // user/org ids whose keys get a higher per-second cap, `id` or `id:rps` (oxjob #1689; highRps.ts)
     COLLECTION_PROXY_KEY?: string;  // Worker secret, same name and value as on users-api (oxjob #1515)
     AUTHOR_FIXES_URL?: string;   // openalex-author-fixes Heroku app (oxjob #1430)      // Service binding to openalex-cv-parser
@@ -443,6 +445,11 @@ const handler = {
         let keyOrgId: string | null = null;  // the key's organization, when it has one
         let accountCreated: number | null = null;  // when the key's account was made (oxjob #1740)
 
+        // POST /private-request (oxjob #3401) is for the accounts in PRIVATE_REQUEST_ACCOUNTS. Anyone else's POST goes through
+        // as it came, so it gets what any unknown path gets.
+        const privateRequest = privateRequestOf(req);
+        if (privateRequest && !apiKey) return handler.fetch(privateRequest.original, env, ctx);
+
         if (apiKey) {
             const authResult = await checkApiKey(apiKey, env);
             if (!authResult.valid) {
@@ -455,7 +462,7 @@ const handler = {
                     console.warn("Invalid API key attempt", {
                         invalidKey: apiKey,
                         ip: req.headers.get("CF-Connecting-IP"),
-                        path: url.pathname,
+                        path: privatePath(req, url) ?? url.pathname,
                         error: authResult.error,
                         userAgent: req.headers.get("User-Agent")
                     });
@@ -499,6 +506,10 @@ const handler = {
                 onetimeCreditsExpiresAt = authResult.onetimeCreditsExpiresAt;
                 userPlan = authResult.plan ?? null;
                 keyAccountIds = [authResult.userId, authResult.orgId].filter((x): x is string => Boolean(x));
+                if (privateRequest) {
+                    if (!queryTextAllowed(env.PRIVATE_REQUEST_ACCOUNTS, keyAccountIds)) return handler.fetch(privateRequest.original, env, ctx);
+                    if (privateRequest.problem) return json(400, { error: "Invalid request body", message: privateRequest.problem });
+                }
                 activationPending = authResult.activationPending === true;
                 keyUserId = authResult.userId ?? null;
                 keyOrgId = authResult.orgId ?? null;
@@ -1646,7 +1657,7 @@ const handler = {
         if (req.method !== "POST") {
             const reason = f1Reason(openalexUrl);
             if (reason) {
-                console.warn(`F1 edge reject: ${reason} ${url.pathname}`); // searchable in Better Stack (#1883)
+                console.warn(`F1 edge reject: ${reason} ${privatePath(req, url) ?? url.pathname}`); // searchable in Better Stack (#1883)
                 await refundCharge();
                 return new Response(JSON.stringify({
                     error: "Invalid request rejected at the API edge",
@@ -2071,8 +2082,13 @@ export default {
     fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
         return withErrorReporting({ env, waitUntil: (p) => ctx.waitUntil(p), request: req }, "fetch",
             async () => {
-                const res = await handler.fetch(req, env, ctx);
-                if (!uiTokenRefused.has(req)) return res;
+                // `request` above stays the POST, so Sentry's path for a private request is /private-request (oxjob #3401).
+                const unwrapped = await unwrapPrivateRequest(req);
+                const res = await handler.fetch(unwrapped, env, ctx).catch((error) => {
+                    // A runtime error's message can quote the URL it failed on.
+                    throw isPrivateRequest(unwrapped) ? new Error(`Private request failed (${error?.name})`) : error;
+                });
+                if (!uiTokenRefused.has(unwrapped)) return res;
                 const out = new Response(res.body, res);  // origin responses have immutable headers
                 out.headers.set(UI_TOKEN_STATUS_HEADER, "refresh");
                 return out;
