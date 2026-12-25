@@ -46,6 +46,8 @@ export function queryWriterRequest(url: URL | string, req: Request, userId: stri
  * the reference checker's X-Credits-Cost. See referenceCheck.ts.
  */
 export const REFERENCE_CHECK_ENTRY_CREDITS = 1;
+/** The checker's price per reference, as /rate-limit shows it; the charge itself is the checker's X-Credits-Cost. */
+export const REFERENCE_CHECK_CREDITS = 10;
 
 export interface EndpointClassification {
     type: EndpointType;

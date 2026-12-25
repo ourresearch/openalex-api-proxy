@@ -24,9 +24,8 @@ export async function unwrapPrivateRequest(req: Request): Promise<Request> {
     const { origin, pathname } = new URL(req.url);
     if (pathname !== "/private-request") return req;
 
-    // Anyone can post here, and this runs before the key check, so a body that says it is too big is never read.
-    const tooBig = Number(req.headers.get("Content-Length")) > MAX_PRIVATE_BODY_BYTES;
-    const target = tooBig ? TOO_BIG : targetOf(origin, await req.clone().text());
+    const body = await smallBody(req);
+    const target = body === null ? TOO_BIG : targetOf(origin, body);
     const headers = new Headers(req.headers);
     headers.delete("Content-Type");
     headers.delete("Content-Length");
@@ -35,9 +34,31 @@ export async function unwrapPrivateRequest(req: Request): Promise<Request> {
     return get;
 }
 
+/**
+ * The body's text, or null when it is too big. Anyone can post here, and this runs before the key check, so no more than
+ * the limit is ever held, whatever the Content-Length says or if there is none.
+ */
+async function smallBody(req: Request): Promise<string | null> {
+    if (Number(req.headers.get("Content-Length")) > MAX_PRIVATE_BODY_BYTES) return null;
+    const reader = req.clone().body?.getReader();
+    if (!reader) return "";
+    const decoder = new TextDecoder();
+    let text = "";
+    let size = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return text + decoder.decode();
+        size += value.byteLength;
+        if (size > MAX_PRIVATE_BODY_BYTES) {
+            reader.cancel().catch(() => {});  // not awaited: a clone's cancel waits for the original, which nobody reads
+            return null;
+        }
+        text += decoder.decode(value, { stream: true });
+    }
+}
+
 /** The URL the body asks for, or what is wrong with it. */
 function targetOf(origin: string, body: string): URL | string {
-    if (new TextEncoder().encode(body).length > MAX_PRIVATE_BODY_BYTES) return TOO_BIG;
     let path: unknown;
     try { path = JSON.parse(body)?.path; } catch { /* refused just below */ }
     if (typeof path === "string" && WORKS_PATH.test(path)) {

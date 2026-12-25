@@ -6,8 +6,8 @@ import { Client } from "pg";
 import { RateLimiter } from "./rateLimiter";
 import { actualCreditCost, originPrice, creditsRemainingForOrigin, settleCredits, profileFixCredits, ORIGIN_COST_HEADER, ORIGIN_REFUND_HEADER, CREDITS_REMAINING_HEADER, GRANDFATHERED_HEADER, WEBSITE_HEADER, RERANK_SHED_HEADER, RERANK_CREDITS_HEADER } from "./creditReconcile";
 import { logAnalytics, markRerankShed, setRequestPerson, shouldSampleEsTook } from "./analytics";
-import { classifyEndpoint, entityFamily, isEntitySearch, countBooleanOperators, countWideOrTerms, WIDE_OR_MAX_TERMS, EndpointClassification, isRerank, bodyAsksRerank, rerankCredits, RERANK_CREDITS, queryTextAllowed, queryWriterRequest } from "./endpointClassifier";
-import { referenceCheckMethodRefusal, referenceCheckRequest, referenceCheckCredits, referenceCheckIntervalMs, referenceCheckPaceMessage } from "./referenceCheck";
+import { classifyEndpoint, entityFamily, isEntitySearch, countBooleanOperators, countWideOrTerms, WIDE_OR_MAX_TERMS, EndpointClassification, isRerank, bodyAsksRerank, rerankCredits, RERANK_CREDITS, queryTextAllowed, queryWriterRequest, REFERENCE_CHECK_CREDITS } from "./endpointClassifier";
+import { LONGEST_LIST_MS, referenceCheckMethodRefusal, referenceCheckRequest, referenceCheckCredits, referenceCheckIntervalMs, referenceCheckPaceMessage } from "./referenceCheck";
 import { f1Reason, f1Message } from "./f1Validation";
 import { checkSearchVolume, searchVolumeMessage } from "./searchVolumeGate";
 import { isKeylessCursorPage, KEYLESS_CURSOR_ERROR } from "./cursorGate";
@@ -833,8 +833,8 @@ const handler = {
             }
             if (!queryTextAllowed(env.REFERENCE_CHECK_ACCOUNTS, keyAccountIds)) {
                 return json(403, {
-                    error: "Not available yet",
-                    message: "The reference check is in testing and not open yet. Nothing was charged.",
+                    error: "Not available",
+                    message: "The reference check isn't available right now. Nothing was charged.",
                 });
             }
             // It runs title searches for the caller, so it stops while search is struggling: ORANGE or RED, which last at
@@ -1522,12 +1522,20 @@ const handler = {
                     contentResponse = new Response(JSON.stringify({ error: "Checking references isn't available on this server yet." }),
                         { status: 503, headers: { "Content-Type": "application/json" } });
                 } else {
+                    const running = (forMs: number) => limiter
+                        .fetch("http://internal/references-running", { method: "POST", body: JSON.stringify({ forMs }) })
+                        .catch((error) => reportError(error, { site: "references_running_do" }));
                     try {
-                        contentResponse = await env.REFERENCE_CHECKER.fetch(referenceCheckRequest(url, req, {
+                        await running(LONGEST_LIST_MS);
+                        const answered = env.REFERENCE_CHECKER.fetch(referenceCheckRequest(url, req, {
                             userId: keyUserId, orgId: keyOrgId,
                             // The entry credit comes back in the settle, so it is still the caller's to spend.
                             creditsRemaining: creditCost + creditsRemainingForOrigin(rateLimitResult.remaining, rateLimitResult.onetimeRemaining),
                         }));
+                        // Kept going when the caller hangs up, which would otherwise leave the account's next list held.
+                        const ended = () => running(0);
+                        ctx.waitUntil(answered.then(ended, ended));
+                        contentResponse = await answered;
                     } catch (error) {
                         console.error("Reference checker call failed:", error);
                         reportError(error, { site: "reference_checker" });
@@ -2584,7 +2592,8 @@ async function handleRateLimitEndpoint(
                 rerank_extra: creditsToUsd(RERANK_CREDITS),
                 content: creditsToUsd(100),
                 semantic: creditsToUsd(10),
-                text: creditsToUsd(100)
+                text: creditsToUsd(100),
+                reference_check_per_reference: creditsToUsd(REFERENCE_CHECK_CREDITS)
             },
             // Legacy credit fields (kept for backward compat during transition)
             credits_limit: maxCreditsPerDay,
@@ -2601,7 +2610,8 @@ async function handleRateLimitEndpoint(
                 rerank_extra: RERANK_CREDITS,
                 content: 100,
                 semantic: 10,
-                text: 100
+                text: 100,
+                reference_check_per_reference: REFERENCE_CHECK_CREDITS
             }
         }
     });

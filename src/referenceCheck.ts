@@ -7,11 +7,14 @@ import { normalizePath } from "./paths";
 import { RATE_LIMITS_DOCS } from "./perSecondLimits";
 
 /**
- * References one account may have checked per second. Calls settle only after they answer, so without a pace, parallel
- * lists would put thousands of title searches on the cluster at once and overspend the balance. A list of 100 takes the
- * checker about 6 s and holds the next call for 5, so in practice an account runs about one full list at a time.
+ * References one account may have checked per second, one list at a time. All callers share the checker's service key, and
+ * a call settles only after it answers: lists side by side would crowd the others out and overspend the balance.
  */
 export const REFERENCES_PER_SECOND = 20;
+/** A running list stops holding the account's next one after this long, should its end never be reported. */
+export const LONGEST_LIST_MS = 90_000;
+/** Retry-After while a list is running: nobody knows when it ends. */
+export const RUNNING_RETRY_SECONDS = 5;
 /** The checker's own limit on one call. */
 const MAX_REFERENCES = 100;
 
@@ -32,8 +35,8 @@ export function referenceCheckIntervalMs(postBody: unknown): number {
 }
 
 export function referenceCheckPaceMessage(retryAfter: number): string {
-    return `References are checked at about ${REFERENCES_PER_SECOND} a second per account. Please wait ${retryAfter}s and ` +
-        `try again, and send up to ${MAX_REFERENCES} references in one call rather than many small calls. ` +
+    return `References are checked one list at a time per account, at up to ${REFERENCES_PER_SECOND} a second. Please wait ` +
+        `${retryAfter}s and try again, and send up to ${MAX_REFERENCES} references in one call rather than many small calls. ` +
         `Nothing was charged. Limits: ${RATE_LIMITS_DOCS}`;
 }
 

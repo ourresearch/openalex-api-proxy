@@ -137,3 +137,14 @@ it('a body that says it is too big is refused unread', async () => {
     expect(privateRequestOf(await unwrapPrivateRequest(post))?.problem).toMatch(/over/);
     expect(clone).not.toHaveBeenCalled();
 });
+
+it('a body that says nothing of its size is read only as far as the limit', async () => {
+    let sent = 0;
+    const endless = new ReadableStream({ pull(c) { sent += 1024; c.enqueue(new Uint8Array(1024).fill(32)); } });
+    const post = new Request('https://api.openalex.org/private-request', { method: 'POST', body: endless, duplex: 'half' } as RequestInit);
+    expect(privateRequestOf(await unwrapPrivateRequest(post))?.problem).toMatch(/over/);
+    expect(sent).toBeLessThan(2 * MAX_PRIVATE_BODY_BYTES);
+    const split = new ReadableStream({ start(c) { const b = new TextEncoder().encode('{"path": "/works?filter=title.search:é"}'); c.enqueue(b.slice(0, 38)); c.enqueue(b.slice(38)); c.close(); } });
+    const fine = await unwrapPrivateRequest(new Request('https://api.openalex.org/private-request', { method: 'POST', body: split, duplex: 'half' } as RequestInit));
+    expect(decodeURIComponent(fine.url)).toBe('https://api.openalex.org/works?filter=title.search:é');
+});

@@ -97,7 +97,7 @@ describe('who gets in', () => {
     it.each(['', 'user-other,org-other'])('a key not in the allowlist (%j): a free 403', async (accounts) => {
         const { res, seen, checks } = await check({ accounts });
         expect(res.status).toBe(403);
-        expect((await res.json() as any).message).toBe('The reference check is in testing and not open yet. Nothing was charged.');
+        expect((await res.json() as any).message).toBe("The reference check isn't available right now. Nothing was charged.");
         expect([seen, checks]).toEqual([[], []]);
     });
 
@@ -210,34 +210,31 @@ describe('what the caller pays', () => {
 
     // The pace lets a second list in while a slow first one is still running, and each sees the balance before the other
     // settles, so together they can pass it, as on /query/text.
-    it('overlapping calls can still overspend; the next call is refused until the reset', async () => {
+    it('a list sent while another runs is refused, so two never spend the same balance', async () => {
         const advance = clock();
         const limiters = new Map();
         const buckets = spent('user-asker', 9000);
-        await check({ limiters, buckets, checker: answers(200, '0'), body: list(1) });  // load the bucket
-        advance(5000);
-        let firstIn = () => {}, bothIn = () => {};
-        const firstReached = new Promise<void>((r) => { firstIn = r; });
-        const bothReached = new Promise<void>((r) => { bothIn = r; });
+        let second: Awaited<ReturnType<typeof check>> | undefined;
         const told: (string | null)[] = [];
-        const checker = async (r: Request) => {
+        const first = await check({ limiters, buckets, body: list(100), checker: async (r) => {
             told.push(r.headers.get('X-Credits-Remaining'));
-            (told.length === 1 ? firstIn : bothIn)();
-            await bothReached;
+            advance(10_000);
+            second = await check({ limiters, buckets, body: list(100) });
             return answers(200, '1000')();
-        };
-        const first = check({ limiters, checker, body: list(100) });
-        await firstReached;
-        advance(5000);
-        const both = await Promise.all([first, check({ limiters, checker, body: list(100) })]);
-        expect(both.map((b) => b.res.status)).toEqual([200, 200]);
-        expect(told).toEqual(['1000', '999']);
-        expect(limiters.get('credits:user:user-asker').dailyCounter.count).toBe(11000);
-        advance(5000);
+        } });
+        expect([first.res.status, second!.res.status, second!.seen]).toEqual([200, 429, []]);
+        expect(told).toEqual(['1000']);
+        expect(limiters.get('credits:user:user-asker').dailyCounter.count).toBe(10000);
         const { res } = await check({ limiters });
         expect(res.status).toBe(429);
         expect((await res.json() as any).reason).toBe('daily_budget');
     });
+});
+
+it('/rate-limit lists the price per reference', async () => {
+    const { res } = await runWorker('/rate-limit', { headers: { Authorization: 'Bearer USERKEY1' }, env: HD });
+    const { rate_limit } = await res.json() as any;
+    expect([rate_limit.endpoint_costs_usd.reference_check_per_reference, rate_limit.credit_costs.reference_check_per_reference]).toEqual([0.001, 10]);
 });
 
 describe('the pace: about 20 references a second per account', () => {
@@ -258,8 +255,8 @@ describe('the pace: about 20 references a second per account', () => {
         expect(res.headers.get('Retry-After')).toBe('5');
         expect(await res.json()).toEqual({
             error: 'Rate limit exceeded', reason: 'reference_check', retryAfter: 5,
-            message: 'References are checked at about 20 a second per account. Please wait 5s and try again, and send up to 100 ' +
-                'references in one call rather than many small calls. Nothing was charged. ' +
+            message: 'References are checked one list at a time per account, at up to 20 a second. Please wait 5s and try again, ' +
+                'and send up to 100 references in one call rather than many small calls. Nothing was charged. ' +
                 'Limits: https://help.openalex.org/api/authentication/#rate-limits',
         });
         expect([seen, checks]).toEqual([[], []]);
@@ -279,6 +276,47 @@ describe('the pace: about 20 references a second per account', () => {
         expect([early.status, early.headers.get('Retry-After')]).toEqual([429, '1']);
         advance(1);
         expect((await check({ limiters })).res.status).toBe(200);
+    });
+
+    it('one list at a time: a second is a free 429 while the first runs, however long, and is let in when it ends', async () => {
+        const advance = clock();
+        const limiters = new Map();
+        let finish = (_: Response) => {};
+        const first = check({ limiters, body: list(100), checker: () => new Promise<Response>((done) => { finish = done; }) });
+        await vi.waitFor(() => expect(limiters.get('credits:user:user-asker').referencesRunningUntil).toBeGreaterThan(0));
+        advance(30_000);
+        const { res, seen, checks } = await check({ limiters });
+        expect([res.status, res.headers.get('Retry-After'), seen, checks]).toEqual([429, '5', [], []]);
+        expect((await check({ limiters, key: 'ORGKEY1' })).res.status).toBe(200);
+        finish(await answers(200, '1000')());
+        expect(used((await first).res)).toBe('1000');
+        expect((await check({ limiters })).res.status).toBe(200);
+    });
+
+    it('a list that fails lets the next one in; one whose end never comes, after 90 s', async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const advance = clock();
+        const limiters = new Map();
+        expect((await check({ limiters, checker: async () => { throw new Error('boom'); } })).res.status).toBe(502);
+        advance(50);
+        expect((await check({ limiters })).res.status).toBe(200);
+        advance(50);
+        void check({ limiters, checker: () => new Promise<Response>(() => {}) });
+        await vi.waitFor(() => expect(limiters.get('credits:user:user-asker').referencesRunningUntil).toBeGreaterThan(Date.now()));
+        advance(85_000);
+        expect((await check({ limiters })).res.status).toBe(429);
+        advance(5_000);
+        expect((await check({ limiters })).res.status).toBe(200);
+    });
+
+    it('a call refused for its balance or its body holds nothing', async () => {
+        const advance = clock();
+        const limiters = new Map();
+        const buckets = spent('user-asker', 10000);
+        expect((await check({ limiters, buckets })).res.status).toBe(429);
+        advance(50);
+        const again = await check({ limiters, buckets });
+        expect((await again.res.json() as any).reason).toBe('daily_budget');
     });
 
     it('another account is not held', async () => {

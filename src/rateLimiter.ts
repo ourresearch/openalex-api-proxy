@@ -3,6 +3,7 @@ import { reportError, withErrorReporting, Invocation, SentryEnv } from './sentry
 import { checkSemanticGate, newSemanticGateState } from "./semanticGate";
 import { checkFirstDollar, FirstDollarState, FIRST_DOLLAR_CREDITS } from "./firstDollar";
 import { budgetDay, dayEndsAt } from "./dailyReset";
+import { RUNNING_RETRY_SECONDS } from "./referenceCheck";
 
 interface TokenBucket {
     tokens: number;
@@ -29,7 +30,7 @@ const PERSIST_INTERVAL_MS = 10000; // 10 seconds
 
 // Paths that never read the daily count, so never start a new day: the per-second gates and the prepaid writeback. The
 // rest are told the budget's reset minute (oxjob #3584; dailyReset.ts) and roll the day by it.
-const NO_DAY_PATHS = new Set(['/check-semantic', '/check-throttle', '/check-boolean', '/check-wide-or', '/check-references',
+const NO_DAY_PATHS = new Set(['/check-semantic', '/check-throttle', '/check-boolean', '/check-wide-or', '/check-references', '/references-running',
     '/begin-writeback', '/restore-consumed', '/sync']);
 
 export class RateLimiter implements DurableObject {
@@ -47,6 +48,7 @@ export class RateLimiter implements DurableObject {
     private lastBooleanTime: number = 0; // oxjob #521/#677: rate limit for >5-operator boolean searches
     private lastWideOrTime: number = 0; // oxjob #876: rate limit for >10-term OR lists on wide filter fields
     private referencesBusyUntil: number = 0; // oxjob #3401: when the next list of references may start (referenceCheck.ts)
+    private referencesRunningUntil: number = 0; // and until when the one before it may still be running
 
     constructor(private readonly state: DurableObjectState, private readonly env: SentryEnv = {}) {
         this.state.blockConcurrencyWhile(async () => {
@@ -168,6 +170,7 @@ export class RateLimiter implements DurableObject {
             onetimeBalance?: number;
             consumedWriteback?: number;
             intervalMs?: number;
+            forMs?: number;
             search?: string;
             rateKey?: string;          // whose per-second tokens to spend, when not the whole object's (oxjob #2471)
             firstDollarPace?: number;  // credits per 5 minutes while a new free account spends its first $1 (oxjob #1740)
@@ -245,10 +248,18 @@ export class RateLimiter implements DurableObject {
         // oxjob #3401: paces POST /references/check. Unlike the gates above, the call let in sets how long the next one
         // waits: a list of 100 holds it for 5 s, one reference for 50 ms.
         if (url.pathname === '/check-references') {
-            if (now < this.referencesBusyUntil) {
-                return Response.json({ success: false, retryAfter: (this.referencesBusyUntil - now) / 1000 });
+            const paced = Math.max(0, this.referencesBusyUntil - now) / 1000;
+            const running = now < this.referencesRunningUntil;
+            if (paced || running) {
+                return Response.json({ success: false, retryAfter: Math.max(paced, running ? RUNNING_RETRY_SECONDS : 0) });
             }
             this.referencesBusyUntil = now + (body.intervalMs ?? 1000);
+            return Response.json({ success: true });
+        }
+
+        // A list starts (forMs: the longest it can take) or ends (0).
+        if (url.pathname === '/references-running') {
+            this.referencesRunningUntil = now + (body.forMs ?? 0);
             return Response.json({ success: true });
         }
 
