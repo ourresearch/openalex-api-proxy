@@ -3,7 +3,7 @@ import { splitFilterString } from './f1Validation';
 import { isChangefilesBrowsePath } from "./changefilesPaths";
 import { normalizePath } from "./paths";
 
-export type EndpointType = 'singleton' | 'list' | 'search' | 'content' | 'semantic' | 'text' | 'query_text' | 'profile_fix';
+export type EndpointType = 'singleton' | 'list' | 'search' | 'content' | 'semantic' | 'text' | 'query_text' | 'reference_check' | 'profile_fix';
 
 /**
  * Natural language to OQL (oxjob #1494): /query/text writes the query with a model, so it costs what the model cost
@@ -40,6 +40,12 @@ export function queryWriterRequest(url: URL | string, req: Request, userId: stri
     if (orgId) forwarded.headers.set(QUERY_WRITER_ORG_HEADER, orgId);
     return forwarded;
 }
+
+/**
+ * Reference checking (oxjob #3401): POST /references/check is let in for one credit, like /query/text, then settled to
+ * the reference checker's X-Credits-Cost. See referenceCheck.ts.
+ */
+export const REFERENCE_CHECK_ENTRY_CREDITS = 1;
 
 export interface EndpointClassification {
     type: EndpointType;
@@ -298,6 +304,11 @@ export function classifyEndpoint(
     // QUERY_TEXT_ENTRY_CREDITS and is settled to the model's cost. Decided before the free translate rule below.
     if (segments[0] === 'query' && segments[1] === 'text') {
         return { type: 'query_text', creditCost: QUERY_TEXT_ENTRY_CREDITS };
+    }
+
+    // Reference checking (oxjob #3401). Only a POST checks anything; the Worker answers other methods with a free 405.
+    if (normalized === 'references/check') {
+        return { type: 'reference_check', creditCost: opts.method?.toUpperCase() === 'POST' ? REFERENCE_CHECK_ENTRY_CREDITS : 0 };
     }
 
     // The translate resource and its free check (/query, /query/oql/<q>, /query/oqo/<q>,

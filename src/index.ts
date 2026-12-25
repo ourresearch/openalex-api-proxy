@@ -7,6 +7,7 @@ import { RateLimiter } from "./rateLimiter";
 import { actualCreditCost, originPrice, creditsRemainingForOrigin, settleCredits, profileFixCredits, ORIGIN_COST_HEADER, ORIGIN_REFUND_HEADER, CREDITS_REMAINING_HEADER, GRANDFATHERED_HEADER, WEBSITE_HEADER, RERANK_SHED_HEADER, RERANK_CREDITS_HEADER } from "./creditReconcile";
 import { logAnalytics, markRerankShed, setRequestPerson, shouldSampleEsTook } from "./analytics";
 import { classifyEndpoint, entityFamily, isEntitySearch, countBooleanOperators, countWideOrTerms, WIDE_OR_MAX_TERMS, EndpointClassification, isRerank, bodyAsksRerank, rerankCredits, RERANK_CREDITS, queryTextAllowed, queryWriterRequest } from "./endpointClassifier";
+import { referenceCheckRequest, referenceCheckCredits } from "./referenceCheck";
 import { f1Reason, f1Message } from "./f1Validation";
 import { checkSearchVolume, searchVolumeMessage } from "./searchVolumeGate";
 import { isKeylessCursorPage, KEYLESS_CURSOR_ERROR } from "./cursorGate";
@@ -46,6 +47,8 @@ export interface Env extends SentryEnv {
     CV_PARSER?: Fetcher;
     QUERY_WRITER?: Fetcher;   // Service binding to openalex-query-writer: /query/text, plain words to OQL (oxjob #1494)
     QUERY_TEXT_ACCOUNTS?: string; // user/org ids allowed to call /query/text (comma-separated); `*` = every valid key; empty = nobody
+    REFERENCE_CHECKER?: Fetcher;   // Service binding to openalex-reference-checker: POST /references/check (oxjob #3401)
+    REFERENCE_CHECK_ACCOUNTS?: string; // who may call it, same rules as QUERY_TEXT_ACCOUNTS
     HIGH_RPS_ACCOUNTS?: string;   // user/org ids whose keys get a higher per-second cap, `id` or `id:rps` (oxjob #1689; highRps.ts)
     COLLECTION_PROXY_KEY?: string;  // Worker secret, same name and value as on users-api (oxjob #1515)
     AUTHOR_FIXES_URL?: string;   // openalex-author-fixes Heroku app (oxjob #1430)      // Service binding to openalex-cv-parser
@@ -803,6 +806,22 @@ const handler = {
             });
         }
 
+        // The same two gates for POST /references/check (oxjob #3401). Other methods go on to the Worker's free 405.
+        if (classification.type === 'reference_check' && req.method === "POST") {
+            if (!hasValidApiKey) {
+                return json(401, {
+                    error: "API key required",
+                    message: "Checking references needs your own API key. Get one free at https://openalex.org/users, then send it as an \"Authorization: Bearer YOUR_KEY\" header.",
+                });
+            }
+            if (!queryTextAllowed(env.REFERENCE_CHECK_ACCOUNTS, keyAccountIds)) {
+                return json(403, {
+                    error: "Not available yet",
+                    message: "The reference check is in testing and not open yet. Nothing was charged.",
+                });
+            }
+        }
+
         // ANON-SEARCH LADDER enforcement (oxjob #521 WS-3 Phase 1; see the
         // comment at the top of the file and searchHealth.ts). Website traffic (trustedUi)
         // is carved out, and so are verified AI assistants (oxjob #1686): each of their searches is a
@@ -1269,6 +1288,8 @@ const handler = {
                 message = `Insufficient budget. This request has no API key, so it counts against the free daily budget shared by everyone on your network's IP address, and that budget is used up ($${dailyRemainingUsd} remaining; resets at ${resetClock(resetMinute)}). Use your own key instead: add ?api_key=YOUR_KEY to the URL, or send it as an "Authorization: Bearer YOUR_KEY" header. Keys are free and have their own budget: https://help.openalex.org/api/authentication/ ${ASK_FOR_A_KEY}`;
             } else if (classification.type === 'query_text') {
                 message = `Insufficient budget. Writing a query from plain words costs what the language model costs (usually $0.02-0.05) and needs some budget left; you have $${dailyRemainingUsd} daily budget and $${prepaidRemainingUsd} prepaid balance remaining. Daily budget resets at ${resetClock(resetMinute)}. Add funds at https://openalex.org/pricing`;
+            } else if (classification.type === 'reference_check') {
+                message = `Insufficient budget. Checking references needs some budget left; you have $${dailyRemainingUsd} daily budget and $${prepaidRemainingUsd} prepaid balance remaining. Daily budget resets at ${resetClock(resetMinute)}. Add funds at https://openalex.org/pricing`;
             } else if (onetimeCreditsBalance > 0) {
                 message = `Insufficient budget. This request costs $${costUsd} but you have $${dailyRemainingUsd} daily budget and $${prepaidRemainingUsd} prepaid balance remaining. Daily budget resets at ${resetClock(resetMinute)}. Add funds at https://openalex.org/pricing`;
             } else {
@@ -1387,11 +1408,13 @@ const handler = {
         // /query/text goes to the query writer Worker, through this same block: one entry credit at /check, then
         // settled to the X-Credits-Cost it reports (oxjob #1494).
         const isQueryText = classification.type === 'query_text';
+        // /references/check goes to the reference checker Worker the same way (oxjob #3401; see referenceCheck.ts).
+        const isReferenceCheck = classification.type === 'reference_check';
         // The Profile Doctor (oxjob #2055) also answers through this block: 0 credits at /check, then settled in either
         // direction to what the app says (holds for new fixes, the rest of a hold back once a fix is priced).
         const isProfileFix = classification.type === 'profile_fix';
 
-        if (isContentRequest || isQueryText || isProfileFix) {
+        if (isContentRequest || isQueryText || isReferenceCheck || isProfileFix) {
             let contentResponse: Response;
             if (isProfileFix) {
                 if (!env.AUTHOR_FIXES_URL) {
@@ -1425,6 +1448,24 @@ const handler = {
                             { status: 502, headers: { "Content-Type": "application/json", "X-Credits-Cost": "0" } });
                     }
                 }
+            } else if (isReferenceCheck) {
+                if (!env.REFERENCE_CHECKER) {
+                    contentResponse = new Response(JSON.stringify({ error: "Checking references isn't available on this server yet." }),
+                        { status: 503, headers: { "Content-Type": "application/json" } });
+                } else {
+                    try {
+                        contentResponse = await env.REFERENCE_CHECKER.fetch(referenceCheckRequest(url, req, {
+                            userId: keyUserId, orgId: keyOrgId,
+                            // The entry credit comes back in the settle, so it is still the caller's to spend.
+                            creditsRemaining: creditCost + creditsRemainingForOrigin(rateLimitResult.remaining, rateLimitResult.onetimeRemaining),
+                        }));
+                    } catch (error) {
+                        console.error("Reference checker call failed:", error);
+                        reportError(error, { site: "reference_checker" });
+                        contentResponse = new Response(JSON.stringify({ error: "The reference check failed; nothing was charged. Try again in a moment." }),
+                            { status: 502, headers: { "Content-Type": "application/json" } });
+                    }
+                }
             } else {
             // contentPath (above the plan gates): content.openalex.org/works/X → /works/X, api.openalex.org/content/X → /X
 
@@ -1445,7 +1486,7 @@ const handler = {
             contentResponse = await env.CONTENT_WORKER.fetch(contentReq);
             }
 
-            // Query text settles in both directions to the query writer's price (settleCredits: /charge past the entry
+            // Query text and the reference check settle in both directions to their Worker's price (settleCredits: /charge past the entry
             // credit, /refund below it; errors are free). An overrun past the caller's balance lands on the daily
             // counter, never on prepaid: we absorb it (Jason, 2026-10-11, oxjob #1494).
             // Content: check if the worker returned a different credit cost (e.g., 1 for 404) and refund.
@@ -1456,12 +1497,14 @@ const handler = {
                 ? profileFixCredits(contentResponse.status, actualCostHeader, contentResponse.headers.get(ORIGIN_REFUND_HEADER))
                 : isQueryText
                 ? actualCreditCost(contentResponse.status, creditCost, actualCostHeader)
+                : isReferenceCheck
+                ? referenceCheckCredits(contentResponse.status, creditCost, actualCostHeader)
                 : Math.min(creditCost, originPrice(actualCostHeader, creditCost));
             let adjustedRemaining = rateLimitResult.remaining ?? 0;
 
             // Refund credits if actual cost < charged cost
             let adjustedOnetimeRemaining = rateLimitResult.onetimeRemaining ?? 0;
-            if (isQueryText || isProfileFix) {
+            if (isQueryText || isReferenceCheck || isProfileFix) {
                 ({ remaining: adjustedRemaining, onetimeRemaining: adjustedOnetimeRemaining } = await settleCredits(limiter, {
                     charged: creditCost, actual: actualCost, dailyLimit: limit, onetimeBalance: onetimeCreditsBalance,
                     remaining: adjustedRemaining, onetimeRemaining: adjustedOnetimeRemaining, fix: isProfileFix, resetMinute,
