@@ -29,7 +29,7 @@ const PERSIST_INTERVAL_MS = 10000; // 10 seconds
 
 // Paths that never read the daily count, so never start a new day: the per-second gates and the prepaid writeback. The
 // rest are told the budget's reset minute (oxjob #3584; dailyReset.ts) and roll the day by it.
-const NO_DAY_PATHS = new Set(['/check-semantic', '/check-throttle', '/check-boolean', '/check-wide-or',
+const NO_DAY_PATHS = new Set(['/check-semantic', '/check-throttle', '/check-boolean', '/check-wide-or', '/check-references',
     '/begin-writeback', '/restore-consumed', '/sync']);
 
 export class RateLimiter implements DurableObject {
@@ -46,6 +46,7 @@ export class RateLimiter implements DurableObject {
     private lastThrottleTime: number = 0; // oxjob #166: admin rate-throttle
     private lastBooleanTime: number = 0; // oxjob #521/#677: rate limit for >5-operator boolean searches
     private lastWideOrTime: number = 0; // oxjob #876: rate limit for >10-term OR lists on wide filter fields
+    private referencesBusyUntil: number = 0; // oxjob #3401: when the next list of references may start (referenceCheck.ts)
 
     constructor(private readonly state: DurableObjectState, private readonly env: SentryEnv = {}) {
         this.state.blockConcurrencyWhile(async () => {
@@ -238,6 +239,16 @@ export class RateLimiter implements DurableObject {
                 return Response.json({ success: false, retryAfter });
             }
             this.lastWideOrTime = now;
+            return Response.json({ success: true });
+        }
+
+        // oxjob #3401: paces POST /references/check. Unlike the gates above, the call let in sets how long the next one
+        // waits: a list of 100 holds it for 5 s, one reference for 50 ms.
+        if (url.pathname === '/check-references') {
+            if (now < this.referencesBusyUntil) {
+                return Response.json({ success: false, retryAfter: (this.referencesBusyUntil - now) / 1000 });
+            }
+            this.referencesBusyUntil = now + (body.intervalMs ?? 1000);
             return Response.json({ success: true });
         }
 

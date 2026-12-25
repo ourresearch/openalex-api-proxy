@@ -106,6 +106,7 @@ describe('switch-over: a count stored by the UTC day', () => {
         const { call, state } = await limiterAt('2026-12-16T20:00:00Z', { count: 400, date: '2026-12-15' });
         await call('/check-semantic', { search: 'x' });
         await call('/check-boolean', { intervalMs: 1000 });
+        await call('/check-references', { intervalMs: 5000 });
         expect((await call('/status', { dailyLimit: 1000, resetMinute: 1260 })).daily!.used).toBe(0);   // /status does
         expect(state.store.get('counter')).toEqual({ count: 400, date: '2026-12-15' });                 // nothing written
     });

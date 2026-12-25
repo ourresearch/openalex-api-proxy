@@ -1,8 +1,9 @@
 // POST /references/check (oxjob #3401): who gets in, what the reference checker is sent, and what the caller pays.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { classifyEndpoint, REFERENCE_CHECK_ENTRY_CREDITS } from './endpointClassifier';
-import { referenceCheckCredits } from './referenceCheck';
-import { runWorker, today } from './testHarness';
+import { referenceCheckCredits, referenceCheckIntervalMs } from './referenceCheck';
+import { RateLimiter } from './rateLimiter';
+import { fakeState, runWorker, today } from './testHarness';
 
 vi.mock('pg', () => ({
     Client: class {
@@ -52,7 +53,14 @@ const left = (r: Response) => r.headers.get('X-RateLimit-Remaining');
 const spent = (account: string, count: number) =>
     ({ [`credits:user:${account}`]: { counter: { count, date: today(`credits:user:${account}`) } } });
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+/** Freeze the clock (not timers, which the harness awaits); returns a function that moves it on. */
+function clock() {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() });
+    return (ms: number) => vi.setSystemTime(Date.now() + ms);
+}
+const list = (n: number) => JSON.stringify({ references: Array(n).fill('Piwowar H, et al. The state of OA.') });
+
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('classification', () => {
     const classify = (path: string, method?: string) => classifyEndpoint(path, new URLSearchParams(), { method });
@@ -172,26 +180,127 @@ describe('what the caller pays', () => {
         expect([unbound.res.status, used(unbound.res), left(unbound.res)]).toEqual([503, '0', '10000']);
     });
 
-    // As on /query/text: each call sees the balance before the others settle, so together they can pass it.
-    it('parallel calls can overspend; the next call is refused until the reset', async () => {
+    // The pace lets a second list in while a slow first one is still running, and each sees the balance before the other
+    // settles, so together they can pass it, as on /query/text.
+    it('overlapping calls can still overspend; the next call is refused until the reset', async () => {
+        const advance = clock();
         const limiters = new Map();
         const buckets = spent('user-asker', 9000);
         await check({ limiters, buckets, method: 'GET', checker: answers(405, '0') });  // load the bucket
-        let release = () => {};
-        const bothIn = new Promise<void>((r) => { release = r; });
-        let inside = 0;
+        let firstIn = () => {}, bothIn = () => {};
+        const firstReached = new Promise<void>((r) => { firstIn = r; });
+        const bothReached = new Promise<void>((r) => { bothIn = r; });
         const told: (string | null)[] = [];
         const checker = async (r: Request) => {
             told.push(r.headers.get('X-Credits-Remaining'));
-            if (++inside === 2) release();
-            await bothIn;
+            (told.length === 1 ? firstIn : bothIn)();
+            await bothReached;
             return answers(200, '1000')();
         };
-        const both = await Promise.all([check({ limiters, checker }), check({ limiters, checker })]);
+        const first = check({ limiters, checker, body: list(100) });
+        await firstReached;
+        advance(5000);
+        const both = await Promise.all([first, check({ limiters, checker, body: list(100) })]);
         expect(both.map((b) => b.res.status)).toEqual([200, 200]);
         expect(told).toEqual(['1000', '999']);
         expect(limiters.get('credits:user:user-asker').dailyCounter.count).toBe(11000);
+        advance(5000);
+        const { res } = await check({ limiters });
+        expect(res.status).toBe(429);
+        expect((await res.json() as any).reason).toBe('daily_budget');
+    });
+});
+
+describe('the pace: about 20 references a second per account', () => {
+    it.each([[1, 50], [20, 1000], [100, 5000], [5000, 5000], [0, 50]])('a list of %i holds the next call for %i ms', (n, ms) => {
+        expect(referenceCheckIntervalMs({ references: Array(n).fill('x') })).toBe(ms);
+    });
+
+    it('anything but a list counts as one reference', () => {
+        for (const body of [null, {}, { references: 'x'.repeat(500) }]) expect(referenceCheckIntervalMs(body)).toBe(50);
+    });
+
+    it('right after a list of 100: a free 429, before the Worker and the hold; let in once the 5 s are up', async () => {
+        const advance = clock();
+        const limiters = new Map();
+        expect((await check({ limiters, body: list(100) })).res.status).toBe(200);
+        const { res, seen, checks, rows } = await check({ limiters });
+        expect(res.status).toBe(429);
+        expect(res.headers.get('Retry-After')).toBe('5');
+        expect(await res.json()).toEqual({
+            error: 'Rate limit exceeded', reason: 'reference_check', retryAfter: 5,
+            message: 'References are checked at about 20 a second per account. Please wait 5s and try again, and send up to 100 ' +
+                'references in one call rather than many small calls. Nothing was charged. ' +
+                'Limits: https://help.openalex.org/api/authentication/#rate-limits',
+        });
+        expect([seen, checks]).toEqual([[], []]);
+        expect([rows[0].blobs[4], rows[0].doubles[1], rows[0].doubles[4]]).toEqual(['reference_check', 429, 0]);
+        advance(4999);
         expect((await check({ limiters })).res.status).toBe(429);
+        advance(1);  // refused calls did not restart the clock
+        expect((await check({ limiters })).res.status).toBe(200);
+    });
+
+    it('one reference holds the next call for only 50 ms', async () => {
+        const advance = clock();
+        const limiters = new Map();
+        await check({ limiters });
+        advance(49);
+        const early = (await check({ limiters })).res;
+        expect([early.status, early.headers.get('Retry-After')]).toEqual([429, '1']);
+        advance(1);
+        expect((await check({ limiters })).res.status).toBe(200);
+    });
+
+    it('another account is not held, nor is a GET', async () => {
+        clock();
+        const limiters = new Map();
+        await check({ limiters, body: list(100) });
+        expect((await check({ limiters, key: 'ORGKEY1' })).res.status).toBe(200);
+        for (let i = 0; i < 2; i++) {
+            expect((await check({ limiters, method: 'GET', checker: answers(405, '0') })).res.status).toBe(405);
+        }
+    });
+
+    it('keeps a clock of its own', async () => {
+        clock();
+        const limiter = new RateLimiter(fakeState() as any);
+        const call = async (path: string, intervalMs: number) => (await (await limiter.fetch(new Request(`http://internal${path}`, {
+            method: 'POST', body: JSON.stringify({ intervalMs }),
+        }))).json() as { success: boolean }).success;
+        expect(await call('/check-references', 5000)).toBe(true);
+        expect(await call('/check-boolean', 1000)).toBe(true);
+        expect(await call('/check-wide-or', 1000)).toBe(true);
+        expect(await call('/check-boolean', 1000)).toBe(false);
+        expect(await call('/check-references', 5000)).toBe(false);
+    });
+
+    it('fails open when the gate errors', async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const limiters = new Map();
+        await check({ limiters });
+        const limiter = limiters.get('credits:user:user-asker');
+        const real = limiter.fetch.bind(limiter);
+        limiter.fetch = async (r: Request) => {
+            if (r.url.endsWith('/check-references')) throw new Error('boom');
+            return real(r);
+        };
+        expect((await check({ limiters })).res.status).toBe(200);
+    });
+});
+
+describe('a POST body that is not a JSON object', () => {
+    it.each([
+        ['/References/Check/', '{"references": ["Piwowar H, et al. The state of OA. PeerJ 2018;6:e4375."]}'],
+        ['/', '{"oql": "works where year is 2025"}'],
+        ['/works', '{"oql": "works where year is 2025"}'],
+    ])('POST %s is refused with an example of its own', async (path, example) => {
+        const { res, seen } = await check({ path, body: '["x"]' });
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({
+            error: 'Invalid request body', message: `A POST body must be a JSON object in UTF-8, such as ${example}.`,
+        });
+        expect(seen).toEqual([]);
     });
 });
 

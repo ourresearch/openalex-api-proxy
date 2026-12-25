@@ -7,7 +7,7 @@ import { RateLimiter } from "./rateLimiter";
 import { actualCreditCost, originPrice, creditsRemainingForOrigin, settleCredits, profileFixCredits, ORIGIN_COST_HEADER, ORIGIN_REFUND_HEADER, CREDITS_REMAINING_HEADER, GRANDFATHERED_HEADER, WEBSITE_HEADER, RERANK_SHED_HEADER, RERANK_CREDITS_HEADER } from "./creditReconcile";
 import { logAnalytics, markRerankShed, setRequestPerson, shouldSampleEsTook } from "./analytics";
 import { classifyEndpoint, entityFamily, isEntitySearch, countBooleanOperators, countWideOrTerms, WIDE_OR_MAX_TERMS, EndpointClassification, isRerank, bodyAsksRerank, rerankCredits, RERANK_CREDITS, queryTextAllowed, queryWriterRequest } from "./endpointClassifier";
-import { referenceCheckRequest, referenceCheckCredits } from "./referenceCheck";
+import { referenceCheckRequest, referenceCheckCredits, referenceCheckIntervalMs, referenceCheckPaceMessage } from "./referenceCheck";
 import { f1Reason, f1Message } from "./f1Validation";
 import { checkSearchVolume, searchVolumeMessage } from "./searchVolumeGate";
 import { isKeylessCursorPage, KEYLESS_CURSOR_ERROR } from "./cursorGate";
@@ -754,7 +754,9 @@ const handler = {
                     });
                     return json(400, {
                         error: "Invalid request body",
-                        message: 'A POST body must be a JSON object in UTF-8, such as {"oql": "works where year is 2025"}.',
+                        message: 'A POST body must be a JSON object in UTF-8, such as ' + (normalizedPath === 'references/check'
+                            ? '{"references": ["Piwowar H, et al. The state of OA. PeerJ 2018;6:e4375."]}.'
+                            : '{"oql": "works where year is 2025"}.'),
                     });
                 }
             }
@@ -1178,6 +1180,41 @@ const handler = {
                 // Fail-open: if DO call fails, allow the request through
                 console.error("Wide OR rate limit check error:", error);
                 reportError(error, { site: "wide_or_rate_limit_do" });
+            }
+        }
+
+        // Pace the reference check per account (oxjob #3401; see REFERENCES_PER_SECOND in referenceCheck.ts).
+        if (classification.type === 'reference_check' && req.method === "POST") {
+            try {
+                const paceCheck = await limiter.fetch("http://internal/check-references", {
+                    method: "POST",
+                    body: JSON.stringify({ intervalMs: referenceCheckIntervalMs(postBody) })
+                }).then(res => res.json() as Promise<{ success: boolean; retryAfter?: number }>);
+
+                if (!paceCheck.success) {
+                    const retryAfter = Math.ceil(paceCheck.retryAfter || 1);
+                    logAnalytics({
+                        ctx, env, apiKey, req, url, scope: 'reference_check', // blob5 — so these 429s are countable in AE
+                        responseTime: Date.now() - startTime,
+                        statusCode: 429,
+                        rateLimit: limit,
+                        rateLimitRemaining: 0,
+                        endpointType: classification.type,
+                        creditCost: 0
+                    });
+                    const resp = json(429, {
+                        error: "Rate limit exceeded",
+                        message: referenceCheckPaceMessage(retryAfter),
+                        reason: "reference_check",
+                        retryAfter
+                    });
+                    resp.headers.set("Retry-After", retryAfter.toString());
+                    return resp;
+                }
+            } catch (error) {
+                // Fail-open: if DO call fails, allow the request through
+                console.error("Reference check pace error:", error);
+                reportError(error, { site: "reference_check_pace_do" });
             }
         }
 
