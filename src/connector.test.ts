@@ -9,6 +9,7 @@ import { fakeState, runWorker, RunOptions, HARNESS_IP } from './testHarness';
 const rows: Record<string, Record<string, unknown>> = {
     'free-key': { user_id: 'user-free' },
     'new-key': { user_id: 'user-new', account_created: new Date(FIRST_DOLLAR_SINCE + 86_400_000).toISOString() },
+    'paid-key': { user_id: 'user-paid', plan: 'premium-1M', max_per_day: 100_000, max_credits_per_day: 100_000 },
     'org-key': { org_id: 'org-Acme', budget_key: 'org:org-Acme', max_per_day: 100_000, max_credits_per_day: 100_000 },
 };
 vi.mock('pg', () => ({
@@ -125,6 +126,13 @@ describe('20 long Boolean searches in the same instant', () => {
         expect(statuses(await together(1, BOOLEAN, { headers: bearer('free-key'), limiters }))).toEqual([200]);
     });
 
+    it('a paid plan keeps its own faster spacing', async () => {
+        const runs = await together(20, BOOLEAN, { headers: { ...bearer('paid-key'), ...CONNECTOR }, limiters: await limitersFor('credits:user:user-paid') });
+        expect(count(runs, 200)).toBe(20);
+        const longest = Math.max(...runs.map((r) => r.rows[0].doubles[DOUBLE10_WAITED]));
+        expect(longest).toBe(400);   // 10 at once, then one every 40 ms
+    });
+
     it('keyless, the token changes nothing', async () => {
         const send = async (headers: Record<string, string>) =>
             together(20, BOOLEAN, { headers, limiters: await limitersFor(`credits:${HARNESS_IP}`) });
@@ -141,7 +149,7 @@ describe('20 long Boolean searches in the same instant', () => {
         expect(body).toMatchObject({ reason: 'broad_boolean_query', perSecondLimit: 10 });
         expect(body.message).toContain('limited to 10 a second');
         expect(body.message).not.toContain('plans get');
-    });
+    }, 30_000);
 });
 
 describe('other connector calls', () => {

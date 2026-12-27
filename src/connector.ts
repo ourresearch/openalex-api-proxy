@@ -11,7 +11,8 @@
 
 import { timingSafeEqual } from "./uiToken";
 
-export const CONNECTOR_HEADER = "X-OpenAlex-Connector";
+// "Token" in the name makes Cloudflare hide the value in invocation logs.
+export const CONNECTOR_HEADER = "X-OpenAlex-Connector-Token";
 export const CONNECTOR_PER_SECOND = 100;  // all requests
 export const CONNECTOR_BOOLEAN = { perSecond: 10, burst: 10 };  // searches with more than 5 AND/OR/NOT
 export const CONNECTOR_MAX_WAIT_MS = 10_000;  // for the whole request, all gates together

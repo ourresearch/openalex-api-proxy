@@ -81,7 +81,7 @@ export interface Env extends SentryEnv {
     // oxjob #1686: the value a Cloudflare Transform Rule puts on X-OpenAlex-Verified-Assistant for
     // Cloudflare-verified AI assistants (see verifiedAssistant.ts). Unset = feature off.
     VERIFIED_ASSISTANT_TOKEN?: string; // Worker secret
-    // oxjob #4119: what the Claude connector sends on X-OpenAlex-Connector, so its calls wait their turn instead of
+    // oxjob #4119: what the Claude connector sends on X-OpenAlex-Connector-Token, so its calls wait their turn instead of
     // getting a per-second 429 (see connector.ts). Unset = feature off.
     CONNECTOR_TOKEN?: string;        // Worker secret
     // oxjob #1692: the private enforcement list (KV key "state") and where its shadow/enforce decisions are counted.
@@ -1121,9 +1121,9 @@ const handler = {
             ? countBooleanOperators(url.searchParams) : 0;
         if (booleanOperators > 5) {
             const hasPaidPlan = userPlan !== null && ENTERPRISE_PLANS.has(userPlan);
-            const { gateRate, rate: booleanRate } = connector
-                ? { gateRate: CONNECTOR_BOOLEAN.perSecond, rate: CONNECTOR_BOOLEAN.perSecond }
-                : booleanSearchLimit(hasPaidPlan, hasValidApiKey);
+            const tier = booleanSearchLimit(hasPaidPlan, hasValidApiKey);
+            const connectorRate = Math.max(CONNECTOR_BOOLEAN.perSecond, tier.gateRate);  // never under the plan's own
+            const { gateRate, rate: booleanRate } = connector ? { gateRate: connectorRate, rate: connectorRate } : tier;
             try {
                 const booleanCheck = await limiter.fetch("http://internal/check-boolean", {
                     method: "POST",
