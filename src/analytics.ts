@@ -70,6 +70,13 @@ export function markRerankShed(req: Request): void {
     RERANK_SHED.add(req);
 }
 
+// How long the proxy held a request for its turn at the per-second limits (oxjob #4119; connector.ts), logged as double10.
+const REQUEST_WAITED = new WeakMap<Request, number>();
+
+export function setRequestWaited(req: Request, ms: number): void {
+    REQUEST_WAITED.set(req, ms);
+}
+
 export function logAnalytics(params: {
     ctx: ExecutionContext;
     env: { ANALYTICS: AnalyticsEngineDataset; VERIFIED_ASSISTANT_TOKEN?: string };
@@ -151,7 +158,8 @@ export function logAnalytics(params: {
                         // ladder 503s, gate 401s, successes) is tagged without each one remembering to.
                         isVerifiedAssistant(params.apiKey, params.req.headers.get(VERIFIED_ASSISTANT_HEADER),
                             params.env.VERIFIED_ASSISTANT_TOKEN) ? 1 : 0,
-                        RERANK_SHED.has(params.req) ? 1 : 0   // double9: rerank asked, dropped under load (oxjob #2003)
+                        RERANK_SHED.has(params.req) ? 1 : 0,  // double9: rerank asked, dropped under load (oxjob #2003)
+                        REQUEST_WAITED.get(params.req) ?? 0   // double10: ms of double1 spent waiting for its turn (0 = none; oxjob #4119)
                     ]
                 });
             } catch (error) {

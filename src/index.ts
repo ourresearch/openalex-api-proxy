@@ -5,7 +5,7 @@ import { isCollectionsPath, collectionsRequest, USERS_API_URL } from './collecti
 import { Client } from "pg";
 import { RateLimiter } from "./rateLimiter";
 import { actualCreditCost, originPrice, creditsRemainingForOrigin, settleCredits, profileFixCredits, ORIGIN_COST_HEADER, ORIGIN_REFUND_HEADER, CREDITS_REMAINING_HEADER, GRANDFATHERED_HEADER, WEBSITE_HEADER, RERANK_SHED_HEADER, RERANK_CREDITS_HEADER } from "./creditReconcile";
-import { logAnalytics, markRerankShed, setRequestPerson, shouldSampleEsTook } from "./analytics";
+import { logAnalytics, markRerankShed, setRequestPerson, setRequestWaited, shouldSampleEsTook } from "./analytics";
 import { classifyEndpoint, entityFamily, isEntitySearch, countBooleanOperators, countWideOrTerms, WIDE_OR_MAX_TERMS, EndpointClassification, isRerank, bodyAsksRerank, rerankCredits, RERANK_CREDITS, queryTextAllowed, queryWriterRequest, REFERENCE_CHECK_CREDITS } from "./endpointClassifier";
 import { LONGEST_LIST_MS, referenceCheckMethodRefusal, referenceCheckRequest, referenceCheckCredits, referenceCheckIntervalMs, referenceCheckPaceMessage } from "./referenceCheck";
 import { f1Reason, f1Message } from "./f1Validation";
@@ -31,6 +31,7 @@ import { contactBudgetFor, contactSpent, markContactSpent, contactBudgetMessage,
 import { loadEnforcement, matchEnforcement, enforceBucket, enforceSpent, markEnforceSpent, enforceDailyLimit, enforceMessage } from "./enforcementList";
 import { resetMinuteOf, secondsUntilReset, nextResetAt, resetClock } from "./dailyReset";
 import { bucketSharesFor, perSecondLimitFor } from "./highRps";
+import { CONNECTOR_BOOLEAN, CONNECTOR_HEADER, CONNECTOR_MAX_WAIT_MS, CONNECTOR_PER_SECOND, isConnector, withoutConnectorHeader } from "./connector";
 import { booleanSearchLimit, perSecondLimitsBody, RATE_LIMITS_DOCS, SEMANTIC_PER_SECOND, WIDE_OR_PER_SECOND } from "./perSecondLimits";
 import { setOriginKey } from "./originKey";
 import { originAbortMs, ORIGIN_ABORT_MS, LONG_ORIGIN_ABORT_MS, ORIGIN_WAIT_HEADER } from "./originAbort";
@@ -80,6 +81,9 @@ export interface Env extends SentryEnv {
     // oxjob #1686: the value a Cloudflare Transform Rule puts on X-OpenAlex-Verified-Assistant for
     // Cloudflare-verified AI assistants (see verifiedAssistant.ts). Unset = feature off.
     VERIFIED_ASSISTANT_TOKEN?: string; // Worker secret
+    // oxjob #4119: what the Claude connector sends on X-OpenAlex-Connector, so its calls wait their turn instead of
+    // getting a per-second 429 (see connector.ts). Unset = feature off.
+    CONNECTOR_TOKEN?: string;        // Worker secret
     // oxjob #1692: the private enforcement list (KV key "state") and where its shadow/enforce decisions are counted.
     // Unset = feature off (see enforcementList.ts).
     ENFORCEMENT?: KVNamespace;
@@ -238,7 +242,7 @@ const handler = {
             const cvPath = url.pathname.replace(/^\/cv-parse/, '') || '/';
             const cvUrl = new URL(req.url);
             cvUrl.pathname = cvPath;
-            const cvResponse = await env.CV_PARSER.fetch(new Request(cvUrl, req));
+            const cvResponse = await env.CV_PARSER.fetch(withoutConnectorHeader(new Request(cvUrl, req)));
             return addCorsHeaders(new Response(cvResponse.body, {
                 status: cvResponse.status,
                 headers: cvResponse.headers,
@@ -931,7 +935,20 @@ const handler = {
         // 2026-10-14: verified AI assistants (5M a day, oxjob #1686) land on 50/s through the same rule.
         // 2026-10-15: keys of accounts listed in HIGH_RPS_ACCOUNTS get their own cap instead, default 500/s: the
         // website's server-rendering key (oxjob #1689; see highRps.ts).
-        const perSecondLimit = perSecondLimitFor(maxCreditsPerDay, keyAccountIds, env.HIGH_RPS_ACCOUNTS);
+        const tierPerSecond = perSecondLimitFor(maxCreditsPerDay, keyAccountIds, env.HIGH_RPS_ACCOUNTS);
+        // The Claude connector, calling with a person's own key (oxjob #4119; connector.ts): higher per-second limits in
+        // a lane of its own, and a call over them waits here for its turn.
+        const connector = hasValidApiKey && !trustedUi && isConnector(req.headers.get(CONNECTOR_HEADER), env.CONNECTOR_TOKEN);
+        const perSecondLimit = connector ? Math.max(tierPerSecond, CONNECTOR_PER_SECOND) : tierPerSecond;
+        let waitedMs = 0;
+        const connectorTurn = () => connector ? { lane: 'connector', maxWaitMs: Math.max(0, CONNECTOR_MAX_WAIT_MS - waitedMs) } : {};
+        const waitForTurn = async (waitMs: number | undefined) => {
+            if (!waitMs) return;
+            const from = Date.now();
+            await new Promise((resolve) => setTimeout(resolve, Math.ceil(waitMs)));
+            waitedMs += Date.now() - from;
+            setRequestWaited(req, waitedMs);
+        };
         // A cap past one object's pace spreads the key over several, each with its share of the cap and the day
         // (bucketSharesFor; oxjob #2039). Only HIGH_RPS_ACCOUNTS caps are that high, so only our own service keys spread:
         // their headers show one share, /rate-limit reads the unspread bucket, and the per-key semantic and boolean gates
@@ -950,7 +967,7 @@ const handler = {
         const freeAccount = keyUserId && !trustedUi && !verifiedAssistant
             && isFreeSemanticCaller(hasValidApiKey, userPlan, onetimeCreditsBalance, isGrandfathered, maxCreditsPerDay) ? keyUserId : null;
         // The same free accounts, if made after the pace went live, spend their first $1 slowly (oxjob #1740).
-        const firstDollarPace = firstDollarPaceFor(Boolean(freeAccount), accountCreated, env.FIRST_DOLLAR_PACE_CREDITS);
+        const firstDollarPace = firstDollarPaceFor(Boolean(freeAccount) && !connector, accountCreated, env.FIRST_DOLLAR_PACE_CREDITS);
         const enforceHit = ((!apiKey && !trustedUi && !verifiedAssistant) || freeAccount)
             ? await matchEnforcement(await loadEnforcement(env.ENFORCEMENT, Date.now()),
                 apiKeysFacts(req, url.searchParams.get("mailto"), refererHostOf(req.headers.get("Referer"))), Date.now(), freeAccount)
@@ -1046,8 +1063,8 @@ const handler = {
             try {
                 const semanticCheck = await limiter.fetch("http://internal/check-semantic", {
                     method: "POST",
-                    body: JSON.stringify({ dailyLimit: limit, search: semanticSearchKey(url) })
-                }).then(res => res.json() as Promise<{ success: boolean; retryAfter?: number }>);
+                    body: JSON.stringify({ dailyLimit: limit, search: semanticSearchKey(url), ...connectorTurn() })
+                }).then(res => res.json() as Promise<{ success: boolean; retryAfter?: number; waitMs?: number }>);
 
                 if (!semanticCheck.success) {
                     const retryAfter = Math.ceil(semanticCheck.retryAfter || 1);
@@ -1079,6 +1096,7 @@ const handler = {
 
                     return errorResponse;
                 }
+                await waitForTurn(semanticCheck.waitMs);
             } catch (error) {
                 // Fail-open: if DO call fails, allow the request through
                 console.error("Semantic rate limit check error:", error);
@@ -1103,16 +1121,18 @@ const handler = {
             ? countBooleanOperators(url.searchParams) : 0;
         if (booleanOperators > 5) {
             const hasPaidPlan = userPlan !== null && ENTERPRISE_PLANS.has(userPlan);
-            const { gateRate, rate: booleanRate } = booleanSearchLimit(hasPaidPlan, hasValidApiKey);
+            const { gateRate, rate: booleanRate } = connector
+                ? { gateRate: CONNECTOR_BOOLEAN.perSecond, rate: CONNECTOR_BOOLEAN.perSecond }
+                : booleanSearchLimit(hasPaidPlan, hasValidApiKey);
             try {
                 const booleanCheck = await limiter.fetch("http://internal/check-boolean", {
                     method: "POST",
-                    body: JSON.stringify({ dailyLimit: limit, intervalMs: 1000 / gateRate })
-                }).then(res => res.json() as Promise<{ success: boolean; retryAfter?: number }>);
+                    body: JSON.stringify({ dailyLimit: limit, intervalMs: 1000 / gateRate, ...(connector && { burst: CONNECTOR_BOOLEAN.burst }), ...connectorTurn() })
+                }).then(res => res.json() as Promise<{ success: boolean; retryAfter?: number; waitMs?: number }>);
 
                 if (!booleanCheck.success) {
                     const retryAfter = Math.ceil(booleanCheck.retryAfter || 1);
-                    const keyHint = hasPaidPlan
+                    const keyHint = hasPaidPlan || connector
                         ? ""
                         : hasValidApiKey
                             ? ` Member+ and Partner plans get ${booleanSearchLimit(true, true).rate} a second (https://openalex.org/pricing).`
@@ -1149,6 +1169,7 @@ const handler = {
 
                     return errorResponse;
                 }
+                await waitForTurn(booleanCheck.waitMs);
             } catch (error) {
                 // Fail-open: if DO call fails, allow the request through
                 console.error("Boolean rate limit check error:", error);
@@ -1169,8 +1190,8 @@ const handler = {
             try {
                 const wideOrCheck = await limiter.fetch("http://internal/check-wide-or", {
                     method: "POST",
-                    body: JSON.stringify({ intervalMs: 1000 })
-                }).then(res => res.json() as Promise<{ success: boolean; retryAfter?: number }>);
+                    body: JSON.stringify({ intervalMs: 1000, ...connectorTurn() })
+                }).then(res => res.json() as Promise<{ success: boolean; retryAfter?: number; waitMs?: number }>);
 
                 if (!wideOrCheck.success) {
                     const retryAfter = Math.ceil(wideOrCheck.retryAfter || 1);
@@ -1208,6 +1229,7 @@ const handler = {
 
                     return errorResponse;
                 }
+                await waitForTurn(wideOrCheck.waitMs);
             } catch (error) {
                 // Fail-open: if DO call fails, allow the request through
                 console.error("Wide OR rate limit check error:", error);
@@ -1281,16 +1303,18 @@ const handler = {
             creditsUsed?: number;
             creditsRequired?: number;
             fromOnetime?: boolean;
+            waitMs?: number;
         };
 
         // Built at call time: the top-up recheck below reruns it with the fresh prepaid balance (and a person who just
         // bought credit is no longer paced).
         // The keys of an org on a contracted daily budget share one bucket (budget_key org:<id>, users-api migration 132) but
         // each keeps its own per-second limit inside it (oxjob #2471). A person's keys share theirs, as before.
-        const rateKey = creditsBucket?.startsWith('org:') ? apiKey : undefined;
+        const orgRateKey = creditsBucket?.startsWith('org:') ? apiKey : undefined;
+        const rateKey = !connector ? orgRateKey : orgRateKey ? `connector:${orgRateKey}` : 'connector';
         const checkBody = () => JSON.stringify({
             dailyLimit: limit, perSecondLimit: Math.ceil(perSecondLimit / shares), credits: creditCost, onetimeBalance: onetimeCreditsBalance,
-            firstDollarPace: onetimeCreditsBalance > 0 ? 0 : firstDollarPace, rateKey, resetMinute,
+            firstDollarPace: onetimeCreditsBalance > 0 ? 0 : firstDollarPace, rateKey, resetMinute, ...connectorTurn(),
         });
         try {
             rateLimitResult = await limiter.fetch("http://internal/check", { method: "POST", body: checkBody() }).then(res => res.json());
@@ -1419,6 +1443,8 @@ const handler = {
             return errorResponse;
         }
 
+        await waitForTurn(rateLimitResult.waitMs);
+
         // Errors are free (oxjob #863): a refusal made at the edge after /check gives the up-front charge back, as the
         // origin's errors, the 504 and the sync-field refusal do. The F1 and URL-length 400s and the content-key 401 used
         // to keep it, so `&limit=1` was charged without the origin ever being asked (oxjob #1762).
@@ -1509,7 +1535,7 @@ const handler = {
                         { status: 503, headers: { "Content-Type": "application/json", "X-Credits-Cost": "0" } });
                 } else {
                     try {
-                        contentResponse = await env.QUERY_WRITER.fetch(queryWriterRequest(url, req, keyUserId, keyOrgId));
+                        contentResponse = await env.QUERY_WRITER.fetch(withoutConnectorHeader(queryWriterRequest(url, req, keyUserId, keyOrgId)));
                     } catch (error) {
                         console.error("Query writer call failed:", error);
                         reportError(error, { site: "query_writer" });
@@ -1558,7 +1584,7 @@ const handler = {
 
             const contentUrl = new URL(url);
             contentUrl.pathname = contentPath;
-            const contentReq = new Request(contentUrl, req);
+            const contentReq = withoutConnectorHeader(new Request(contentUrl, req));
 
             contentResponse = await env.CONTENT_WORKER.fetch(contentReq);
             }
@@ -1927,7 +1953,7 @@ const handler = {
                 // origin hang — exactly the health signal the monitor exists for.
                 observeSearchHealth(env, ctx, {
                     endpointType: classification.type,
-                    ms: Date.now() - startTime,
+                    ms: Date.now() - startTime - waitedMs,  // held by us, not slow
                     status: 504,
                     anon: !apiKey
                 });
@@ -2076,7 +2102,7 @@ const handler = {
         // the collateral-damage signal. Fire-and-forget — never blocks the user.
         observeSearchHealth(env, ctx, {
             endpointType: classification.type,
-            ms: Date.now() - startTime,
+            ms: Date.now() - startTime - waitedMs,  // held by us, not slow
             status: response.status,
             anon: !apiKey
         });

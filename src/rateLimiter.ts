@@ -1,6 +1,7 @@
 import { splitCharge } from "./creditReconcile";
 import { reportError, withErrorReporting, Invocation, SentryEnv } from './sentry';
-import { checkSemanticGate, newSemanticGateState } from "./semanticGate";
+import { checkSemanticGate, newSemanticGateState, SemanticGateState } from "./semanticGate";
+import { takeTurn, TurnState } from "./turns";
 import { checkFirstDollar, FirstDollarState, FIRST_DOLLAR_CREDITS } from "./firstDollar";
 import { budgetDay, dayEndsAt } from "./dailyReset";
 import { RUNNING_RETRY_SECONDS } from "./referenceCheck";
@@ -33,6 +34,15 @@ const PERSIST_INTERVAL_MS = 10000; // 10 seconds
 const NO_DAY_PATHS = new Set(['/check-semantic', '/check-throttle', '/check-boolean', '/check-wide-or', '/check-references', '/references-running',
     '/begin-writeback', '/restore-consumed', '/sync']);
 
+const newTurnState = (): TurnState => ({ tat: 0 });
+
+/** The gate state of one lane, made on first use. */
+function laneState<S>(gates: Map<string, S>, lane: string, make: () => S): S {
+    let gate = gates.get(lane);
+    if (!gate) gates.set(lane, gate = make());
+    return gate;
+}
+
 export class RateLimiter implements DurableObject {
     // Per-second tokens (memory only): one per key when the caller names one (rateKey: the keys of an org that share
     // one daily bucket keep their own per-second limit, oxjob #2471), else one for the whole object ('').
@@ -43,10 +53,12 @@ export class RateLimiter implements DurableObject {
     // storage key, read or write); tokens start full (the refill caps them at the pace).
     private firstDollar: FirstDollarState = { spent: 0, tokens: Infinity, lastRefill: 0 };
     private firstDollarPace = 0;  // the pace the last /check applied; /charge's settle-ups count against it too
-    private semanticGate = newSemanticGateState(); // one semantic search a second (semanticGate.ts)
+    // The three per-second gates below, each per `lane` ('' or 'connector', oxjob #4119): a queue of the Claude
+    // connector's calls never holds up or refuses the same person's other calls, or the other way round.
+    private semanticGates = new Map<string, SemanticGateState>(); // one semantic search a second (semanticGate.ts)
+    private booleanGates = new Map<string, TurnState>(); // oxjob #521/#677: rate limit for >5-operator boolean searches
+    private wideOrGates = new Map<string, TurnState>(); // oxjob #876: rate limit for >10-term OR lists on wide filter fields
     private lastThrottleTime: number = 0; // oxjob #166: admin rate-throttle
-    private lastBooleanTime: number = 0; // oxjob #521/#677: rate limit for >5-operator boolean searches
-    private lastWideOrTime: number = 0; // oxjob #876: rate limit for >10-term OR lists on wide filter fields
     private referencesBusyUntil: number = 0; // oxjob #3401: when the next list of references may start (referenceCheck.ts)
     private referencesRunningUntil: number = 0; // and until when the one before it may still be running
 
@@ -175,9 +187,12 @@ export class RateLimiter implements DurableObject {
             rateKey?: string;          // whose per-second tokens to spend, when not the whole object's (oxjob #2471)
             firstDollarPace?: number;  // credits per 5 minutes while a new free account spends its first $1 (oxjob #1740)
             fix?: boolean;             // a Profile Doctor settlement (oxjob #2055): see /refund
+            maxWaitMs?: number;        // hold a call up to this long for its turn instead of refusing it (oxjob #4119)
+            burst?: number;            // calls a gate lets through at once before spacing them (default 1)
+            lane?: string;             // whose gate state to use (default '')
             resetMinute?: number;      // the budget's reset minute after 00:00 UTC (oxjob #3584); absent = midnight UTC
         }>();
-        const { dailyLimit, perSecondLimit, credits = 1, onetimeBalance = 0 } = body;
+        const { dailyLimit, perSecondLimit, credits = 1, onetimeBalance = 0, maxWaitMs = 0, burst = 1, lane = '' } = body;
 
         const now = Date.now();
         const resetMinute = body.resetMinute ?? 0;
@@ -200,7 +215,8 @@ export class RateLimiter implements DurableObject {
         // One semantic search a second per client (in-memory only). Counts searches,
         // not requests: a refetch of the same search within the second passes.
         if (url.pathname === '/check-semantic') {
-            return Response.json(checkSemanticGate(this.semanticGate, now, body.search ?? ''));
+            const gate = laneState(this.semanticGates, lane, newSemanticGateState);
+            return Response.json(checkSemanticGate(gate, now, body.search ?? '', burst, maxWaitMs));
         }
 
         // Mirrors /check-semantic: in-memory 1 req/s gate, no daily side-effects.
@@ -221,28 +237,14 @@ export class RateLimiter implements DurableObject {
         // Caller sets intervalMs per tier: 40ms (25/s) for paid plans (#677),
         // 200ms (5/s) for other valid-key clients, 1000ms (1/s) for anonymous.
         if (url.pathname === '/check-boolean') {
-            const BOOLEAN_INTERVAL_MS = body.intervalMs ?? 1000;
-            const elapsed = now - this.lastBooleanTime;
-            if (this.lastBooleanTime > 0 && elapsed < BOOLEAN_INTERVAL_MS) {
-                const retryAfter = (BOOLEAN_INTERVAL_MS - elapsed) / 1000;
-                return Response.json({ success: false, retryAfter });
-            }
-            this.lastBooleanTime = now;
-            return Response.json({ success: true });
+            return Response.json(takeTurn(laneState(this.booleanGates, lane, newTurnState), now, body.intervalMs ?? 1000, burst, maxWaitMs));
         }
 
         // oxjob #876: 1 req/s for filter OR-lists with >10 distinct terms on a wide
         // field (topics/concepts). Same shape as /check-boolean, separate timer so
         // the two throttles don't share a clock.
         if (url.pathname === '/check-wide-or') {
-            const WIDE_OR_INTERVAL_MS = body.intervalMs ?? 1000;
-            const elapsed = now - this.lastWideOrTime;
-            if (this.lastWideOrTime > 0 && elapsed < WIDE_OR_INTERVAL_MS) {
-                const retryAfter = (WIDE_OR_INTERVAL_MS - elapsed) / 1000;
-                return Response.json({ success: false, retryAfter });
-            }
-            this.lastWideOrTime = now;
-            return Response.json({ success: true });
+            return Response.json(takeTurn(laneState(this.wideOrGates, lane, newTurnState), now, body.intervalMs ?? 1000, burst, maxWaitMs));
         }
 
         // oxjob #3401: paces POST /references/check. Unlike the gates above, the call let in sets how long the next one
@@ -427,8 +429,10 @@ export class RateLimiter implements DurableObject {
             perSecondBucket.lastRefill = now;
         }
 
-        if (perSecondBucket.tokens < 1) {
-            const retryAfter = (1 - perSecondBucket.tokens) / perSecondLimit!;
+        // Short of a token, a caller that may wait goes on if one refills in time; taking it below puts the bucket in
+        // debt, which is the queue (oxjob #4119).
+        const retryAfter = Math.max(0, (1 - perSecondBucket.tokens) / perSecondLimit!);
+        if (retryAfter * 1000 > maxWaitMs) {
             return Response.json({
                 success: false,
                 remaining: Math.max(0, dailyLimit - this.dailyCounter!.count),
@@ -522,7 +526,8 @@ export class RateLimiter implements DurableObject {
             remaining: newDailyRemaining,
             onetimeRemaining: newOnetimeRemaining,
             creditsUsed: credits,
-            fromOnetime
+            fromOnetime,
+            waitMs: retryAfter * 1000
         });
     }
 
