@@ -4,6 +4,7 @@
 //
 // A budget's minute is a hash of its RateLimiter name (credits:user:<id>, credits:<ip>, ...), so all of a person's
 // keys, which share one budget, share one time. users-api's limit notice computes the same hash (limit_notice.py).
+// The exception: orgs that count calendar days in UTC (CALENDAR_DAY_BUCKETS; oxjob #2471).
 //
 // A budget's day is labelled with the UTC date of (now - shift), shift being its minute read as -12 h to +12 h from
 // midnight, and its count starts again only when that label moves past the stored date. A count stored before the
@@ -13,8 +14,13 @@
 export const MINUTES_PER_DAY = 1440;
 const DAY_MS = 86_400_000;
 
-/** FNV-1a (32-bit) over the name's UTF-8 bytes, mod 1,440: the budget's reset minute after 00:00 UTC. */
+/** Budgets that count calendar days in UTC, so they reset at midnight (oxjob #2471). Every other org keeps its own time:
+ *  moving it would shift the day of callers who plan around their reset. */
+const CALENDAR_DAY_BUCKETS = new Set(["credits:org:org-QHStMM2wcJno"]);
+
+/** The budget's reset minute after 00:00 UTC: FNV-1a (32-bit) over the name's UTF-8 bytes, mod 1,440, except the above. */
 export function resetMinuteOf(bucket: string): number {
+    if (CALENDAR_DAY_BUCKETS.has(bucket)) return 0;
     let h = 0x811c9dc5;
     for (const b of new TextEncoder().encode(bucket)) h = Math.imul(h ^ b, 0x01000193);
     return (h >>> 0) % MINUTES_PER_DAY;

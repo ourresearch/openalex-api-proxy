@@ -36,6 +36,7 @@ db.keys.set('pool-c', orgRow(POOL));
 db.keys.set('pool-spent', orgRow({ org_id: 'org-Spent', budget_key: 'org:org-Spent', onetime_credits_balance: 0,
     onetime_credits_expires_at: '2099-01-01T00:00:00' }));   // a pool that reads 0 this month
 db.keys.set('nopool-b', orgRow({ org_id: 'org-Day2', budget_key: 'org:org-Day2' }));   // used once: the writeback runs only when the key's lookup is fresh, not cached
+for (const k of ['calendar-a', 'calendar-b']) db.keys.set(k, orgRow({ org_id: 'org-QHStMM2wcJno', budget_key: 'org:org-QHStMM2wcJno', ...POOL }));
 db.keys.set('nopool-a', orgRow({ org_id: 'org-Day', budget_key: 'org:org-Day' }));
 
 const HD = { HYPERDRIVE: { connectionString: 'postgres://test' } };
@@ -64,6 +65,16 @@ describe('all keys of an org on a contracted budget spend one day', () => {
             const { res, checks } = await runWorker('/works', { headers: key(k), env: HD });
             expect(res.status).toBe(200);
             expect(checks[0]).toMatchObject({ bucket: 'credits:org:org-Pool', dailyLimit: 100_000 });
+        }
+    });
+
+    it('an org that counts calendar days in UTC: headers and /rate-limit say midnight, on both keys', async () => {
+        const midnight = Math.ceil((new Date().setUTCHours(24, 0, 0, 0) - Date.now()) / 1000);
+        for (const k of ['calendar-a', 'calendar-b']) {
+            const { res } = await runWorker('/works', { headers: key(k), env: HD });
+            expect(Math.abs(Number(res.headers.get('X-RateLimit-Reset')) - midnight)).toBeLessThanOrEqual(2);
+            const status = await (await runWorker('/rate-limit', { headers: key(k), env: HD })).res.json() as { rate_limit: { resets_at: string } };
+            expect(status.rate_limit.resets_at).toMatch(/T00:00:00\.000Z$/);
         }
     });
 

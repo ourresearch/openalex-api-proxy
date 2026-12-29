@@ -29,6 +29,12 @@ describe('reset minute', () => {
         for (const n of perHour) expect(Math.abs(n - 2000)).toBeLessThan(200);
     });
 
+    it('is midnight UTC for an org that counts calendar days, and unchanged for every other org (oxjob #2471)', () => {
+        expect(resetMinuteOf('credits:org:org-QHStMM2wcJno')).toBe(0);
+        expect(resetMinuteOf('credits:org:org-Pool')).toBe(638);
+        expect(resetMinuteOf('credits:org:org-Day')).toBe(42);
+    });
+
     it('reads as a time of day', () => {
         expect(resetClock(0)).toBe('00:00 UTC');
         expect(resetClock(877)).toBe('14:37 UTC');
