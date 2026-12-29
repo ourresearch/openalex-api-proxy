@@ -172,18 +172,18 @@ describe("code run in Anthropic's cloud (oxjob #1686, 23 Dec 2026)", () => {
         expect(checks).toEqual([{ bucket: `credits:verified-assistant:${CLOUD_IP}`, dailyLimit: 5_000_000, perSecondLimit: 50 }]);
     });
 
-    it('ORANGE: an exact quote in full text takes 8 of the pool\'s 20, for Claude\'s code and for anyone else (oxjob #4131)', async () => {
+    it('ORANGE: an exact quote in full text takes the whole pool for 2 seconds, for Claude\'s code and for anyone else (oxjob #4131)', async () => {
         vi.spyOn(Date, 'now').mockReturnValue(Date.now());
         const { ns, bodies } = health();
         const env = { FORCE_HEALTH_STATE: 'ORANGE', SEARCH_HEALTH: ns };
         const QUOTE = '/works?filter=fulltext.search.exact:%22the+quick+brown+fox+jumps%22&per_page=25';
         for (const opts of [{ ip: CLOUD_IP, headers: code }, {}]) {
             const out: number[] = [];
-            for (const u of [QUOTE, QUOTE, QUOTE, SEARCH]) out.push((await run(u, { ...opts, env })).res.status);
-            expect(out).toEqual([200, 200, 429, 200]);
+            for (const u of [QUOTE, QUOTE, SEARCH]) out.push((await run(u, { ...opts, env })).res.status);
+            expect(out).toEqual([200, 429, 429]);
         }
-        expect(bodies[0]).toEqual({ force: 'ORANGE', pool: 'cloud-code', cost: 8 });
-        expect(bodies[3]).toEqual({ force: 'ORANGE', pool: 'cloud-code' });
+        expect(bodies[0]).toEqual({ force: 'ORANGE', pool: 'cloud-code', cost: 40 });
+        expect(bodies[2]).toEqual({ force: 'ORANGE', pool: 'cloud-code' });
     });
 
     it('ORANGE: 20/s in a pool of its own, and other keyless callers keep their 20/s', async () => {

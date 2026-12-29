@@ -200,10 +200,12 @@ export interface AnonBucket {
 
 // A keyless search that looks up an exact quote in papers' full text takes several places in the bucket (oxjob #4131).
 // 29 Dec 2026: one program sent ~400 of them a minute from Anthropic's cloud, well inside its 20/s, and they were 15%
-// of the cluster's work (up to a third of its disk reads) while ~85% of ordinary keyless searches were refused. One costs
-// 6 to 25 ordinary searches by three measurements; 8 is near the lowest. The bucket serves whoever fits, so under real
-// load these wait until ordinary searches leave room. No effect at GREEN. Set it to 1 to undo.
-export const FULLTEXT_QUOTE_COST = 8;
+// of the cluster's work (up to a third of its disk reads) while ~85% of ordinary keyless searches were refused. It was 8
+// places at first. Two later fits of disk reads (283 minutes, then 90) put one at 80 and 43 ordinary searches, and 230 a
+// minute passed at YELLOW (60/s) and slowed searches with a key from ~400 to ~660 ms while CPU stayed under 50%. So 40,
+// just under the lower fit: alone in a bucket, 1.5 a second at YELLOW and one every 2 seconds at ORANGE. The bucket serves
+// whoever fits, so these wait until ordinary searches leave room. No effect at GREEN. 1 = off.
+export const FULLTEXT_QUOTE_COST = 40;
 const FULLTEXT_QUOTE_RE = /(?:^|[,|])\s*!?\s*fulltext\.search\.exact\s*:[^,]*["\u201C\u201D]/i;
 export function anonSearchCost(url: URL): number {
     return url.searchParams.getAll('filter').some(f => FULLTEXT_QUOTE_RE.test(f)) ? FULLTEXT_QUOTE_COST : 1;

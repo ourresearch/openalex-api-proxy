@@ -191,6 +191,19 @@ describe('checkBudget (anon-class token bucket)', () => {
         expect(checkBudget(O, fresh(), t0, { 0: Infinity, 1: 1, 2: 0.3, 3: 0 }, 8).ok).toBe(true);   // never impossible at a slow rate
     });
 
+    it('exact quotes alone: 1.5 a second at YELLOW, one every 2 seconds at ORANGE (oxjob #4131)', () => {
+        const served = (level: HealthLevel) => {
+            const b = fresh();
+            let ok = 0;
+            for (let ms = 0; ms < 60_000; ms += 100) if (checkBudget(level, b, 1_000_000 + ms, undefined, FULLTEXT_QUOTE_COST).ok) ok++;
+            return ok;
+        };
+        expect(served(Y)).toBeGreaterThanOrEqual(85);
+        expect(served(Y)).toBeLessThanOrEqual(91);
+        expect(served(O)).toBeGreaterThanOrEqual(28);
+        expect(served(O)).toBeLessThanOrEqual(31);
+    });
+
     it('ORANGE refills at 20/s after exhaustion', () => {
         const b = fresh();
         const t0 = 1_000_000;
