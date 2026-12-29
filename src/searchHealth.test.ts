@@ -5,6 +5,8 @@ import {
     nextLevel,
     newBucket,
     checkBudget,
+    anonSearchCost,
+    FULLTEXT_QUOTE_COST,
     MIN_BUCKET_SAMPLES,
     BUCKET_MS,
     SearchHealthController,
@@ -134,6 +136,20 @@ describe('nextLevel', () => {
     });
 });
 
+describe('anonSearchCost (oxjob #4131)', () => {
+    const cost = (qs: string) => anonSearchCost(new URL('https://api.openalex.org/works?' + qs));
+    it('an exact quote in full text takes several places, however it is written', () => {
+        expect(cost('filter=fulltext.search.exact:%22the+quick+brown+fox%22&per_page=25')).toBe(FULLTEXT_QUOTE_COST);
+        expect(cost('filter=publication_year:2024,fulltext.search.exact:"a b c"')).toBe(FULLTEXT_QUOTE_COST);
+        expect(cost('filter=is_oa:true&filter=fulltext.search.exact:"a b c"')).toBe(FULLTEXT_QUOTE_COST);
+    });
+    it('every other search takes one', () => {
+        for (const qs of ['search=climate', 'search="climate change"', 'filter=fulltext.search:climate', 'filter=fulltext.search.exact:climate',
+            'filter=title.search.exact:"climate change"', 'filter=title_and_abstract.search:"a b",publication_year:2024',
+            'filter=fulltext.search.exact:climate,title.search:"a b"', '']) expect(cost(qs)).toBe(1);
+    });
+});
+
 describe('checkBudget (anon-class token bucket)', () => {
     const G = 0 as HealthLevel, Y = 1 as HealthLevel, O = 2 as HealthLevel, R = 3 as HealthLevel;
     const fresh = (): AnonBucket => ({ tokens: 0, lastRefill: 0 });
@@ -161,6 +177,18 @@ describe('checkBudget (anon-class token bucket)', () => {
         const denied = checkBudget(Y, b, now);
         expect(denied.ok).toBe(false);
         expect(denied.retryAfter).toBeGreaterThanOrEqual(1);
+    });
+
+    it('a costly search takes its cost, and waits while cheap ones use the bucket up (oxjob #4131)', () => {
+        const b = fresh();
+        const t0 = 1_000_000;
+        expect([1, 2, 3].map(() => checkBudget(O, b, t0, undefined, 8).ok)).toEqual([true, true, false]);   // 20 tokens: 8 + 8, 4 left
+        expect([1, 2, 3, 4, 5].map(() => checkBudget(O, b, t0).ok)).toEqual([true, true, true, true, false]);
+        expect(checkBudget(O, b, t0 + 100, undefined, 8).ok).toBe(false);   // 2 tokens back: too few for a quote ...
+        expect(checkBudget(O, b, t0 + 100).ok).toBe(true);                  // ... enough for an ordinary search
+        expect(checkBudget(O, b, t0 + 500, undefined, 8).ok).toBe(true);    // left alone, the bucket serves it
+        expect(checkBudget(G, b, t0, undefined, 8).ok).toBe(true);          // GREEN: no effect
+        expect(checkBudget(O, fresh(), t0, { 0: Infinity, 1: 1, 2: 0.3, 3: 0 }, 8).ok).toBe(true);   // never impossible at a slow rate
     });
 
     it('ORANGE refills at 20/s after exhaustion', () => {

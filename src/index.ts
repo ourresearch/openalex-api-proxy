@@ -19,7 +19,7 @@ import { normalizePath, trimTrailingSlashes } from "./paths";
 import { mintUiToken, networkOf, verifyUiToken, verifyTurnstile } from "./uiToken";
 import { isAnthropicCloudCode, isVerifiedAssistant, VERIFIED_ASSISTANT_HEADER, VERIFIED_ASSISTANT_CREDITS_PER_DAY } from "./verifiedAssistant";
 import {
-    SearchHealthController, observeSearchHealth, checkAnonSearchBudget, checkSemanticBudget, cachedHealthLevel,
+    SearchHealthController, observeSearchHealth, checkAnonSearchBudget, anonSearchCost, checkSemanticBudget, cachedHealthLevel,
     GLOBAL_HEALTH_DO_NAME, SEMANTIC_HEALTH_DO_NAME, PROFILE_HEADER,
 } from "./searchHealth";
 import { reportError, withErrorReporting, SentryEnv } from "./sentry";
@@ -875,7 +875,7 @@ const handler = {
         // Any spelling of /works (/entities/works, /v2/works) is a works search (oxjob #1886).
         const cloudCode = verifiedAssistant && isAnthropicCloudCode(req.headers.get("CF-Connecting-IP"), req.headers.get("User-Agent"));
         if (!apiKey && !trustedUi && (!verifiedAssistant || cloudCode) && classification.type === 'search' && entityFamily(normalizedPath)?.family === "works") {
-            const verdict = await checkAnonSearchBudget(env, ctx, cloudCode ? 'cloud-code' : 'keyless');
+            const verdict = await checkAnonSearchBudget(env, ctx, cloudCode ? 'cloud-code' : 'keyless', anonSearchCost(url));
             if (!verdict.ok) {
                 const statusCode = verdict.statusCode ?? 503;
                 const retryAfter = verdict.retryAfter ?? 60;

@@ -198,6 +198,17 @@ export interface AnonBucket {
     lastRefill: number;
 }
 
+// A keyless search that looks up an exact quote in papers' full text takes several places in the bucket (oxjob #4131).
+// 29 Dec 2026: one program sent ~400 of them a minute from Anthropic's cloud, well inside its 20/s, and they were 15%
+// of the cluster's work (up to a third of its disk reads) while ~85% of ordinary keyless searches were refused. One costs
+// 6 to 25 ordinary searches by three measurements; 8 is near the lowest. The bucket serves whoever fits, so under real
+// load these wait until ordinary searches leave room. No effect at GREEN. Set it to 1 to undo.
+export const FULLTEXT_QUOTE_COST = 8;
+const FULLTEXT_QUOTE_RE = /(?:^|[,|])\s*!?\s*fulltext\.search\.exact\s*:[^,]*["\u201C\u201D]/i;
+export function anonSearchCost(url: URL): number {
+    return url.searchParams.getAll('filter').some(f => FULLTEXT_QUOTE_RE.test(f)) ? FULLTEXT_QUOTE_COST : 1;
+}
+
 // Mutates b (refill + consume). Capacity = 1 second's worth of the current
 // rate, so a state change re-caps naturally on the next call.
 // NOTE (review 2026-07-02): this duplicates the perSecondBucket math inline in
@@ -206,19 +217,20 @@ export interface AnonBucket {
 // Follow-up: extract this tested pure helper and have RateLimiter use it.
 export function checkBudget(
     level: HealthLevel, b: AnonBucket, now: number, refill: Record<HealthLevel, number> = BUCKET_REFILL,
+    cost = 1,
 ): { ok: boolean; retryAfter?: number } {
     const rate = refill[level];
     if (rate === Infinity) return { ok: true };
     if (rate === 0) return { ok: false, retryAfter: 60 };
     const elapsedSec = Math.max(0, (now - b.lastRefill) / 1000);
-    // Capacity is one second of rate, but at least one token: a sub-1/s rate (the semantic ladder) must still pass a request.
-    b.tokens = Math.min(Math.max(1, rate), b.tokens + elapsedSec * rate);
+    // Capacity is one second of rate, but at least this request's cost: a sub-1/s rate (the semantic ladder) must still pass one.
+    b.tokens = Math.min(Math.max(cost, rate), b.tokens + elapsedSec * rate);
     b.lastRefill = now;
-    if (b.tokens >= 1) {
-        b.tokens -= 1;
+    if (b.tokens >= cost) {
+        b.tokens -= cost;
         return { ok: true };
     }
-    return { ok: false, retryAfter: Math.max(1, Math.ceil((1 - b.tokens) / rate)) };
+    return { ok: false, retryAfter: Math.max(1, Math.ceil((cost - b.tokens) / rate)) };
 }
 
 // ---- The semantic ladder (oxjob #1433, Jason's yes 2026-10-17) -----------
@@ -417,20 +429,23 @@ export class SearchHealthController implements DurableObject {
         // Phase 1: the enforcement check. Called by the Worker for keyless
         // non-GUI works search (the healthy fast path skips this entirely).
         // Optional {pool} names the bucket (default: the keyless one everyone shares).
+        // Optional {cost} is how many places this search takes (anonSearchCost; default 1).
         // Optional {force} applies a manually-pinned level (FORCE_HEALTH_STATE)
         // while still using the shared bucket for token accounting.
         if (url.pathname === '/check-anon-budget' && request.method === 'POST') {
             let force: HealthLevel | null = null;
             let pool: AnonPool = 'keyless';
+            let cost = 1;
             try {
-                const body = await request.json<{ force?: string; pool?: string }>();
+                const body = await request.json<{ force?: string; pool?: string; cost?: number }>();
                 if (body.pool === 'cloud-code') pool = 'cloud-code';
+                if (body.cost === FULLTEXT_QUOTE_COST) cost = body.cost;
                 const idx = LEVEL_NAMES.indexOf((body.force || '') as (typeof LEVEL_NAMES)[number]);
                 if (idx > 0) force = idx as HealthLevel; // GREEN-force short-circuits Worker-side
             } catch { /* no body → no force */ }
             await this.rollBuckets(now);
             const level = force ?? this.level;
-            const verdict = checkBudget(level, this.anonBuckets[pool], now, this.profile.refill);
+            const verdict = checkBudget(level, this.anonBuckets[pool], now, this.profile.refill, cost);
             // Shape Retry-After for denials (review finding: the raw bucket math
             // yields 1s for any rate ≥ 1, which synchronizes the whole denied
             // class into 1-second retry waves against this single DO). Jittered,
@@ -811,8 +826,8 @@ type HealthEnv = { SEARCH_HEALTH: DurableObjectNamespace; FORCE_HEALTH_STATE?: s
 //   pinned YELLOW/ORANGE → deny (honor the operator's protective intent);
 //   fresh ORANGE/RED → 503 (fail closed exactly when it matters);
 //   unknown/stale/healthy → allow + console.error (availability, visibly).
-export async function checkAnonSearchBudget(env: HealthEnv, ctx: ExecutionContext, pool: AnonPool = 'keyless'): Promise<BudgetVerdict> {
-    return checkTrackBudget(SEARCH_TRACK, env, ctx, pool);
+export async function checkAnonSearchBudget(env: HealthEnv, ctx: ExecutionContext, pool: AnonPool = 'keyless', cost = 1): Promise<BudgetVerdict> {
+    return checkTrackBudget(SEARCH_TRACK, env, ctx, pool, cost);
 }
 
 // The same check on the semantic ladder (oxjob #1433), for free and anonymous semantic searches only; the caller
@@ -821,7 +836,7 @@ export async function checkSemanticBudget(env: HealthEnv, ctx: ExecutionContext)
     return checkTrackBudget(SEMANTIC_TRACK, env, ctx);
 }
 
-async function checkTrackBudget(track: Track, env: HealthEnv, ctx: ExecutionContext, pool: AnonPool = 'keyless'): Promise<BudgetVerdict> {
+async function checkTrackBudget(track: Track, env: HealthEnv, ctx: ExecutionContext, pool: AnonPool = 'keyless', cost = 1): Promise<BudgetVerdict> {
     const forced = parseForceState(env[track.forceVar]);
     if (forced === 0) return { ok: true, state: 'GREEN (forced)' };
     if (forced === 3) return { ok: false, state: 'RED (forced)', statusCode: 503, retryAfter: 60 };
@@ -845,7 +860,7 @@ async function checkTrackBudget(track: Track, env: HealthEnv, ctx: ExecutionCont
         const resp = await stub.fetch('http://internal/check-anon-budget', {
             method: 'POST',
             headers: track.headers,
-            body: JSON.stringify({ ...(forceParam ? { force: forceParam } : {}), ...(pool !== 'keyless' ? { pool } : {}) }),
+            body: JSON.stringify({ ...(forceParam ? { force: forceParam } : {}), ...(pool !== 'keyless' ? { pool } : {}), ...(cost !== 1 ? { cost } : {}) }),
             signal: AbortSignal.timeout(BUDGET_FETCH_TIMEOUT_MS),
         });
         const j = await resp.json<{ ok: boolean; retryAfter?: number; state: string }>();
