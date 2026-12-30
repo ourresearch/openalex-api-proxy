@@ -20,13 +20,15 @@ export function isChangefilesBrowsePath(pathname: string): boolean {
     return /^changefiles(\/\d{4}-\d{2}-\d{2})?$/.test(normalizePath(pathname));
 }
 
-// The forms a plan-gated (daily-sync) path is judged in: as written, and with encoded separators (%2F, %5C, any case)
-// decoded and runs of slashes merged. The origin decodes %2F before it routes, so /snapshots%2Fcredentials reached
-// the credentials route past a gate that compared the encoded text (oxjob #1762). Only the two gated matchers below
-// use this: an encoded slash is legitimate elsewhere (/works/https%3A%2F%2Fdoi.org%2F...), and the free browse
-// matcher must never match more than it says.
+// The forms a plan-gated (daily-sync) path is judged in: as written, and as the origin routes it, with every encoded
+// ASCII character decoded once and runs of slashes merged. The origin decodes the whole path before it routes, so
+// /snapshots%2Fcredentials (oxjob #1762) and /snapshots/%63redentials (oxjob #1831) reached the credentials route past
+// a gate that compared the encoded text. Only the two gated matchers below use this: an encoded slash is legitimate
+// elsewhere (/works/https%3A%2F%2Fdoi.org%2F...), and the free browse matcher must never match more than it says.
 function dailySyncForms(pathname: string): string[] {
-    const decoded = pathname.replace(/%2f|%5c/gi, '/').replace(/\/{2,}/g, '/');
+    const decoded = pathname
+        .replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+        .replace(/\\/g, '/').replace(/\/{2,}/g, '/');
     return decoded === pathname ? [normalizePath(pathname)] : [normalizePath(pathname), normalizePath(decoded)];
 }
 

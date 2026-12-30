@@ -122,6 +122,20 @@ describe("encoded separators in daily-sync paths", () => {
         }
     });
 
+    it("the gated matchers see any encoded letter, digit or dot as itself (oxjob #1831)", () => {
+        for (const p of ["/snapshots/%63redentials", "/%73napshots/credentials", "/%53NAPSHOTS/%43redentials", "/snapshots/credential%73/",
+                         "/%73%6e%61%70%73%68%6f%74%73%2f%63%72%65%64%65%6e%74%69%61%6c%73"]) {
+            expect(isSnapshotCredentialsPath(p), p).toBe(true);
+        }
+        for (const p of ["/%63hangefiles/2026-10-20/works.parquet", "/changefiles/2026%2D10-2%30/works.parquet", "/changefiles/2026-10-20/works%2Eparquet"]) {
+            expect(isChangefileDownloadPath(p), p).toBe(true);
+        }
+        for (const p of ["/snapshots/credentials%3Fx", "/snapshots/%2563redentials", "/snapshots/%zzredentials", "/works/W1", "/%77orks/W1"]) {
+            expect(isSnapshotCredentialsPath(p) || isChangefileDownloadPath(p), p).toBe(false);  // the origin routes none of these there
+        }
+        expect(isChangefilesBrowsePath("/%63hangefiles")).toBe(false);
+    });
+
     it("the free browse matcher still matches only what it says, and the predicates stay exclusive", () => {
         for (const p of ["/changefiles%2F2026-10-20", "/changefiles%2F2026-10-20%2Fworks.parquet"]) {
             expect(isChangefilesBrowsePath(p), p).toBe(false);
@@ -196,6 +210,20 @@ describe("daily-sync gates judge the path the content worker is asked for", () =
         const file = await runWorker("/content/changefiles%2F2026-10-20%2Fworks_2026-10-20.jsonl.gz", { env });
         expect(file.res.status).toBe(401);
         expect(w.paths).toEqual([]);
+    });
+
+    it("nor does an encoded letter: POST /snapshots/%63redentials (oxjob #1831)", async () => {
+        const origin: string[] = [];
+        const fetch = async (input: string | Request) => {
+            origin.push(typeof input === "string" ? input : input.url);
+            return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+        };
+        const creds = (headers: Record<string, string> = {}) => runWorker("/snapshots/%63redentials", { method: "POST", env: HD, headers, fetch });
+        expect((await creds()).res.status).toBe(401);
+        expect((await creds({ Authorization: "Bearer free-key" })).res.status).toBe(403);
+        expect(origin).toEqual([]);
+        expect((await creds({ Authorization: "Bearer sync-key" })).res.status).toBe(200);
+        expect(origin).toHaveLength(1);
     });
 
     it("an encoded slash in a works lookup is unaffected", async () => {
