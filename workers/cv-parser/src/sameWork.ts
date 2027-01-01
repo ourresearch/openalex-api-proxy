@@ -54,10 +54,17 @@ export function card(work: any, key: string): Card {
   };
 }
 
-/** The publication as one CV line: "Authors (Year). Title." with whatever parts the CV gave. */
+/**
+ * The publication as one CV line: "Authors (Year). Title. Venue, pages." with whatever parts the CV gave. The venue and
+ * pages let Jev apply its "different venue" rule, as on the full reference strings #1318 measured (oxjob #4529): with
+ * title, year and authors alone, the author's own article with a similar title passed for her conference abstract.
+ */
 export function citationLine(pub: CvPublication, year: number | null): string {
   const authors = typeof pub.authors === 'string' ? pub.authors.trim() : '';
-  const parts = [authors, year !== null ? `(${year})` : '', `${(pub.title || '').trim()}.`].filter(Boolean);
+  const venue = typeof pub.venue === 'string' ? pub.venue.trim() : '';
+  const pages = typeof pub.pages === 'string' ? pub.pages.trim() : '';
+  const where = [venue, pages].filter(Boolean).join(', ');
+  const parts = [authors, year !== null ? `(${year})` : '', `${(pub.title || '').trim()}.`, where ? `${where}.` : ''].filter(Boolean);
   return parts.join(' ').replace(/\.\./g, '.');
 }
 

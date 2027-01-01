@@ -214,7 +214,9 @@ async function parsePublicationsWithClaude(
     // default and uses a denser tokenizer, so max_tokens is raised and the
     // text block is located by type below (content[0] may be a thinking block).
     model: 'claude-sonnet-5',
-    max_tokens: 16000,
+    // 20000 (was 16000): venue and pages add about 15 output tokens a publication (oxjob #4529). A non-streaming call
+    // may ask for at most 21,333 (the SDK refuses a call it expects to pass 10 minutes).
+    max_tokens: 20000,
     messages: [
       {
         role: 'user',
@@ -225,6 +227,8 @@ For each publication, return a JSON array where each element has:
 - "doi": the DOI if present anywhere in the reference (just the DOI like "10.1234/example", not a URL). Look for patterns like "doi:", "DOI:", "https://doi.org/", or "dx.doi.org/". Return null if no DOI found.
 - "year": the publication year (4-digit number), or null
 - "authors": a string with the author names as they appear, or null
+- "venue": where it appeared, as written: the journal, book, proceedings or event name, or null
+- "pages": the page or page range as written (for example "129-146" or "134"), or null
 
 Important:
 - Strip any HTML tags, superscript markers, or formatting from titles

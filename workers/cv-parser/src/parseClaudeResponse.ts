@@ -33,13 +33,29 @@ export function parsePublicationsJson(content: string): CvPublication[] {
 
   return parsed.flatMap((p: unknown): CvPublication[] => {
     if (!p || typeof p !== 'object' || Array.isArray(p)) return [];
-    const { title, doi, year, authors } = p as Record<string, unknown>;
+    const { title, doi, year, authors, venue, pages } = p as Record<string, unknown>;
     if (typeof title !== 'string' && typeof doi !== 'string') return [];
+    // Where it appeared and its pages (oxjob #4529): shown to Jev and to the person, so trimmed and capped; left out
+    // when the CV gave none.
+    const v = shortText(venue, MAX_VENUE_CHARS);
+    const pg = shortText(typeof pages === 'number' && Number.isInteger(pages) ? String(pages) : pages, MAX_PAGES_CHARS);
     return [{
       title: typeof title === 'string' ? title : '',
       doi: typeof doi === 'string' ? doi : null,
       year: cleanYear(year),
       authors: typeof authors === 'string' ? authors : null,
+      ...(v ? { venue: v } : {}),
+      ...(pg ? { pages: pg } : {}),
     }];
   });
+}
+
+const MAX_VENUE_CHARS = 300;
+const MAX_PAGES_CHARS = 40;
+
+/** A trimmed, whitespace-collapsed string of at most `max` characters, or null (empty or not a string). */
+function shortText(value: unknown, max: number): string | null {
+  if (typeof value !== 'string') return null;
+  const s = value.replace(/\s+/g, ' ').trim();
+  return s ? s.substring(0, max) : null;
 }

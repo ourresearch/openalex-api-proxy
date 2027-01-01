@@ -9,7 +9,8 @@
  *   5. Short title / last-resort keyword search
  *
  * In strategies 2-5, Jev (TypeSafe's decision model) decides which result, if any, is the publication (sameWork.ts,
- * oxjob #1330); the word-overlap `bestMatch` decides only when Jev can't answer.
+ * oxjob #1330); the word-overlap `bestMatch` decides only when Jev can't answer. Neither sees a result whose pages
+ * can't be the CV entry's (`withoutPageConflicts`, oxjob #4529).
  *
  * The apiBase parameter controls which URL to call. When running
  * inside the proxy's service binding, set OPENALEX_API_BASE to the
@@ -25,6 +26,10 @@ export interface CvPublication {
   doi?: string | null;
   year?: number | null;
   authors?: string | null;
+  /** Where it appeared, as the CV wrote it: journal, book, proceedings or event (oxjob #4529). */
+  venue?: string | null;
+  /** The page or page range, as the CV wrote it ("129-146", "p. 134") (oxjob #4529). */
+  pages?: string | null;
 }
 
 export interface MatchedWork {
@@ -307,11 +312,12 @@ export function bestMatch(
  * Jev can't answer (no key, timeout, error) does the word-overlap `bestMatch` decide, as before #1330.
  */
 async function pick(
-  results: any[] | undefined,
+  allResults: any[] | undefined,
   publication: CvPublication,
   year: number | null,
   threshold: number
 ): Promise<PublicationMatch | null> {
+  const results = withoutPageConflicts(allResults, publication);
   if (!results || results.length === 0) return null;
   const shown = results
     .map((r, i) => ({ r, i, s: titleSimilarity(publication.title, r.display_name) }))
@@ -323,6 +329,76 @@ async function pick(
   if (jev) return jev.work ? { work: jev.work, matcher: 'jev', p: jev.p } : null;
   const fallback = bestMatch(results, publication, threshold);
   return fallback ? { work: fallback, matcher: 'heuristic', p: null } : null;
+}
+
+// ─── Pages ───────────────────────────────────────────────────
+
+/**
+ * A candidate whose pages can't hold the CV entry's pages is a different work, unless its title is near-identical
+ * (titleSimilarity at or above this), where a typo in either record is the likelier story (oxjob #4529). Measured on
+ * 2,308,405 publisher-deposited references that print their own title, page and the true work's DOI: the page falls
+ * outside OpenAlex's pages for 2.03%, and outside with a title scoring under 0.9 for 0.38% (0.35% at 0.8, 0.43% at
+ * 0.95). ZD 31821's two wrong matches scored 0.615 and 0.38.
+ */
+export const PAGES_OVERRIDE_TITLE_SIMILARITY = 0.9;
+
+/**
+ * Page text as [first, last]: "129-146", "129–146", "pp. 129-146", "p. 134", "134", and "1129-46" (= 1129-1146).
+ * Null for anything else (roman numerals, article numbers like "e0012", several ranges), so only plain pages compare.
+ */
+export function pageRange(text: unknown): [number, number] | null {
+  if (typeof text === 'number') text = String(text);
+  if (typeof text !== 'string') return null;
+  const s = text.trim().replace(/^(?:págs?|pags?|pgs?|pp|p|s)\.?\s*(?=\d)/i, '');
+  const m = /^(\d{1,6})(?:\s*[-‐‑‒–—]\s*(\d{1,6}))?$/.exec(s);
+  if (!m) return null;
+  const first = Number(m[1]);
+  let last = m[2] === undefined ? first : Number(m[2]);
+  if (m[2] !== undefined && last < first && m[2].length < m[1].length) {
+    // Shortened last page: 1129-46 means 1129-1146.
+    last = Number(m[1].slice(0, m[1].length - m[2].length) + m[2]);
+  }
+  if (last < first) return null;
+  return [first, last];
+}
+
+/** The work's own pages (biblio), when both are plain page numbers (or only a first page). */
+function workPageRange(work: any): [number, number] | null {
+  const fp = work?.biblio?.first_page;
+  const lp = work?.biblio?.last_page;
+  if (typeof fp !== 'string' || !/^\d{1,6}$/.test(fp.trim())) return null;
+  if (lp == null || lp === '') return pageRange(fp);
+  if (typeof lp !== 'string' || !/^\d{1,6}$/.test(lp.trim())) return null;
+  return pageRange(`${fp.trim()}-${lp.trim()}`);
+}
+
+/**
+ * True when the CV entry and the work both give plain pages and the two ranges don't meet: an abstract on p. 134 of a
+ * proceedings is not an article on pp. 231-251 of a journal (ZD 31821).
+ */
+export function pagesConflict(publication: CvPublication, work: any): boolean {
+  const cv = pageRange(publication.pages);
+  const w = workPageRange(work);
+  if (!cv || !w) return false;
+  return cv[1] < w[0] || w[1] < cv[0];
+}
+
+/**
+ * The results a matcher may choose from: those whose pages could be the entry's, or whose title is near-identical.
+ * Measured on publisher-deposited references (a person wrote the first page, the DOI names the true work): the cited
+ * first page falls outside OpenAlex's pages for 1.69% of 26.3M pairs (oxjob #4529); the title override above keeps
+ * about four in five of those.
+ */
+function withoutPageConflicts(results: any[] | undefined, publication: CvPublication): any[] | undefined {
+  if (!results || !pageRange(publication.pages)) return results;
+  return results.filter((r) => {
+    if (!pagesConflict(publication, r)) return true;
+    if (titleSimilarity(publication.title, r.display_name) >= PAGES_OVERRIDE_TITLE_SIMILARITY) return true;
+    console.log(
+      `  Pages rule out "${String(r.display_name ?? '').substring(0, 50)}" (pp. ${r.biblio?.first_page}-${r.biblio?.last_page ?? ''}, CV ${publication.pages})`
+    );
+    return false;
+  });
 }
 
 // ─── Title cleaning ──────────────────────────────────────────
