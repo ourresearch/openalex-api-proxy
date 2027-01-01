@@ -9,6 +9,9 @@ import { reportError } from "./sentry";
 /** Calls a network may make: a minute's worth at once, refilled one a second, and this many a UTC day. */
 export const SORTS_PER_MINUTE = 60;
 export const SORTS_PER_DAY = 1000;
+/** All networks together, a UTC day: about five times the searches typed on the site (Dec 2026), and about $4. */
+export const ALL_SORTS_PER_DAY = 50_000;
+const ALL_SORTS_PER_SECOND = 100;
 /** The query writer gives its model 2 s; this is for a writer that doesn't answer at all. */
 export const SORT_WAIT_MS = 3000;
 
@@ -44,14 +47,17 @@ const reportTrouble = (site: string, error: unknown) =>
  */
 async function withinCap(ip: string | null, limiters: DurableObjectNamespace): Promise<boolean> {
     try {
-        const limiter = limiters.get(limiters.idFromName(`sort:${networkOf(ip) ?? ip ?? "anon"}`));
-        const ask = (path: string, body: object) => limiter
+        const own = `sort:${networkOf(ip) ?? ip ?? "anon"}`;
+        const ask = (path: string, body: object, counter = own) => limiters.get(limiters.idFromName(counter))
             .fetch(`http://internal/${path}`, { method: "POST", body: JSON.stringify(body) })
             .then(r => r.json() as Promise<{ success: boolean }>);
         // /check-boolean is the limiter's plain "one per interval, with a burst" gate; on this object it times sorts.
         const minute = await ask('check-boolean', { intervalMs: 60_000 / SORTS_PER_MINUTE, burst: SORTS_PER_MINUTE });
         if (!minute.success) return false;
-        return (await ask('check', { dailyLimit: SORTS_PER_DAY, perSecondLimit: SORTS_PER_MINUTE, credits: 1 })).success;
+        const day = await ask('check', { dailyLimit: SORTS_PER_DAY, perSecondLimit: SORTS_PER_MINUTE, credits: 1 });
+        if (!day.success) return false;
+        // last, so a network past its own cap can't use up everyone's
+        return (await ask('check', { dailyLimit: ALL_SORTS_PER_DAY, perSecondLimit: ALL_SORTS_PER_SECOND, credits: 1 }, 'sort:all')).success;
     } catch (error) {
         reportTrouble("query_sort_limit", error);
         return false;

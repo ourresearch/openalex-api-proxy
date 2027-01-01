@@ -1,7 +1,7 @@
 // POST /query/sort (oxjob #1660): for the website only, free, on a cap of its own, and "search" whenever it can't say.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mintUiToken } from './uiToken';
-import { querySort, SORTS_PER_DAY, SORTS_PER_MINUTE } from './querySort';
+import { ALL_SORTS_PER_DAY, querySort, SORTS_PER_DAY, SORTS_PER_MINUTE } from './querySort';
 import { withErrorReporting } from './sentry';
 import { runWorker, RunOptions, today, DOUBLE7_TRUSTED_UI, HARNESS_IP, HARNESS_UI_SECRET } from './testHarness';
 import type { RateLimiter } from './rateLimiter';
@@ -73,8 +73,8 @@ describe('free, and off the person\'s budget', () => {
         const limiters = new Map<string, RateLimiter>();
         const { res, checks, rows } = await sort({ headers: headers as Record<string, string>, limiters });
         expect(res.status).toBe(200);
-        expect([...limiters.keys()]).toEqual([BUCKET]);
-        expect(checks.map((c) => c.bucket)).toEqual([BUCKET]);
+        expect([...limiters.keys()]).toEqual([BUCKET, 'sort:all']);
+        expect(checks.map((c) => c.bucket)).toEqual([BUCKET, 'sort:all']);
         expect(rows[0].doubles[4]).toBe(0);  // credits
         expect(lookups.count).toBe(0);
     });
@@ -115,6 +115,16 @@ describe('the cap per network', () => {
         expect(over.res.status).toBe(200);
         expect(over.body).toEqual({ route: 'search' });
         expect(over.writer).not.toHaveBeenCalled();
+    });
+
+    it('all networks share a day of their own, which a network past its cap can\'t use up', async () => {
+        const full = { 'sort:all': { counter: { count: ALL_SORTS_PER_DAY, date: today() } } };
+        const over = await sort({ buckets: full });
+        expect(over.body).toEqual({ route: 'search' });
+        expect(over.writer).not.toHaveBeenCalled();
+        const limiters = new Map<string, RateLimiter>();
+        await sort({ limiters, buckets: { [BUCKET]: { counter: { count: SORTS_PER_DAY, date: today() } } } });
+        expect([...limiters.keys()]).toEqual([BUCKET]);
     });
 
     it('an IPv6 household is one network', async () => {
