@@ -18,12 +18,27 @@ describe('pageRange', () => {
     ['págs. 33-48', [33, 48]],
     ['1129-46', [1129, 1146]],
     ['S. 12-19', [12, 19]],
+    ['pp 129-146', [129, 146]],
+    ['12345-12350', [12345, 12350]],
+    ['1105-09', [1105, 1109]],
+    ['9999', [9999, 9999]],
   ])('reads %j', (text, want) => {
     expect(pageRange(text)).toEqual(want);
   });
 
   it.each([['e0012'], ['xii-xv'], ['12-19, 22-30'], ['146-129'], [''], [null], [undefined], [{}], ['art. 5']])(
     'leaves %j alone',
+    (text) => {
+      expect(pageRange(text)).toBeNull();
+    }
+  );
+
+  it.each([['S134'], ['P04012'], ['p134'], ['pp129-146']])('needs a dot or space after the prefix: %j', (text) => {
+    expect(pageRange(text)).toBeNull();
+  });
+
+  it.each([['0'], ['0-5'], ['120-0'], ['045001'], ['12-013'], ['1298-05'], ['12345'], ['p. 104501'], [12345]])(
+    'reads no page in %j (zero, a leading zero, or an article number)',
     (text) => {
       expect(pageRange(text)).toBeNull();
     }
@@ -78,6 +93,23 @@ describe('pagesConflict', () => {
     expect(pagesConflict({ title: 't', pages: '12' }, { biblio: { first_page: null, last_page: null } })).toBe(false);
     expect(pagesConflict({ title: 't', pages: '12' }, {})).toBe(false);
     expect(pagesConflict({ title: 't', pages: '12' }, { biblio: { first_page: '15', last_page: null } })).toBe(true);
+  });
+
+  it('leaves the end open when the work has no last page', () => {
+    expect(pagesConflict({ title: 't', pages: '134' }, { biblio: { first_page: '129', last_page: null } })).toBe(false);
+    expect(pagesConflict({ title: 't', pages: '120-130' }, { biblio: { first_page: '129', last_page: '' } })).toBe(false);
+  });
+
+  it('says nothing when the work has an article number for a page', () => {
+    for (const biblio of [
+      { first_page: '045001', last_page: null },
+      { first_page: '45001', last_page: null },
+      { first_page: '45001', last_page: '45001' },
+      { first_page: '0', last_page: '9' },
+    ]) {
+      expect(pagesConflict({ title: 't', pages: '12' }, { biblio })).toBe(false);
+    }
+    expect(pagesConflict({ title: 't', pages: '12' }, { biblio: { first_page: '12345', last_page: '12350' } })).toBe(true);
   });
 });
 
@@ -155,5 +187,42 @@ describe('matchPublication on ZD 31821', () => {
     expect(titleSimilarity(entry.title, same.display_name)).toBeGreaterThanOrEqual(PAGES_OVERRIDE_TITLE_SIMILARITY);
     stub([same], same.display_name);
     expect((await matchPublication(entry))?.work.id).toBe(same.id);
+  });
+
+  it.each([
+    ['基于深度学习的图像识别方法研究综述', '基于深度学习的图像识别方法研究综述'],
+    ['A Protecao do patrimonio genetico humano', 'A Proteção do patrimônio genético humano'],
+  ])('keeps the same title in any script, with or without accents: %s', async (cvTitle, oaTitle) => {
+    setJevKey('k');
+    const work = { ...W2581721207, display_name: oaTitle };
+    stub([work], oaTitle);
+    expect((await matchPublication({ title: cvTitle, year: 2017, pages: '33-48' }))?.work.id).toBe(work.id);
+  });
+
+  it('with Jev down, takes a result on other pages only if the title is the same', async () => {
+    const W1176530721 = {
+      id: 'https://openalex.org/W1176530721',
+      display_name: 'O novo crime de invasão de dispositivo informático',
+      publication_year: 2015,
+      biblio: { first_page: '69', last_page: '87' },
+    };
+    stub([W1176530721], null);
+    expect(await matchPublication({ ...abstract2014, pages: 'p. 134' })).toBeNull();
+
+    // One word more in a long title: near-identical, so Jev may choose it, but word overlap may not.
+    const entry = { title: W2581721207.display_name, year: 2017, pages: '33-48' };
+    const longer = { ...W2581721207, display_name: `Novo: ${entry.title}` };
+    stub([longer], null);
+    expect(await matchPublication(entry)).toBeNull();
+    setJevKey('k');
+    stub([longer], longer.display_name);
+    expect((await matchPublication(entry))?.work.id).toBe(longer.id);
+
+    setJevKey(undefined);
+    stub([W2581721207], null);
+    expect(await matchPublication({ ...entry, title: entry.title.toUpperCase() })).toMatchObject({
+      matcher: 'heuristic',
+      work: { id: W2581721207.id },
+    });
   });
 });

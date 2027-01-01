@@ -9,8 +9,8 @@
  *   5. Short title / last-resort keyword search
  *
  * In strategies 2-5, Jev (TypeSafe's decision model) decides which result, if any, is the publication (sameWork.ts,
- * oxjob #1330); the word-overlap `bestMatch` decides only when Jev can't answer. Neither sees a result whose pages
- * can't be the CV entry's (`withoutPageConflicts`, oxjob #4529).
+ * oxjob #1330); the word-overlap `bestMatch` decides only when Jev can't answer. A result whose pages can't be the CV
+ * entry's reaches Jev only with a near-identical title, and `bestMatch` only with the same title (oxjob #4529).
  *
  * The apiBase parameter controls which URL to call. When running
  * inside the proxy's service binding, set OPENALEX_API_BASE to the
@@ -309,7 +309,9 @@ export function bestMatch(
 /**
  * One strategy's answer. Jev chooses among the five results whose titles are closest to the publication's (shown in
  * the API's order, which is what #1318 measured), and its "none of these" stands: the next strategy runs. Only when
- * Jev can't answer (no key, timeout, error) does the word-overlap `bestMatch` decide, as before #1330.
+ * Jev can't answer (no key, timeout, error) does the word-overlap `bestMatch` decide, as before #1330. Word overlap
+ * can't tell "O crime de ..." from "O novo crime de ...", so it may take a result on other pages only if the title is
+ * the same.
  */
 async function pick(
   allResults: any[] | undefined,
@@ -327,7 +329,9 @@ async function pick(
     .map((x) => x.r);
   const jev = await jevPick(citationLine(publication, year), year, shown, _jevKey);
   if (jev) return jev.work ? { work: jev.work, matcher: 'jev', p: jev.p } : null;
-  const fallback = bestMatch(results, publication, threshold);
+  const title = foldTitle(publication.title);
+  const safe = results.filter((r) => !pagesConflict(publication, r) || foldTitle(r.display_name) === title);
+  const fallback = bestMatch(safe, publication, threshold);
   return fallback ? { work: fallback, matcher: 'heuristic', p: null } : null;
 }
 
@@ -335,46 +339,83 @@ async function pick(
 
 /**
  * A candidate whose pages can't hold the CV entry's pages is a different work, unless its title is near-identical
- * (titleSimilarity at or above this), where a typo in either record is the likelier story (oxjob #4529). Measured on
- * 2,308,405 publisher-deposited references that print their own title, page and the true work's DOI: the page falls
- * outside OpenAlex's pages for 2.03%, and outside with a title scoring under 0.9 for 0.38% (0.35% at 0.8, 0.43% at
- * 0.95). ZD 31821's two wrong matches scored 0.615 and 0.38.
+ * (the same once folded, or titleSimilarity of the folded titles at or above this), where a typo in either record is
+ * the likelier story (oxjob #4529). Measured on 2,308,405 publisher-deposited references that print their own title,
+ * page and the true work's DOI, before titles were folded and unknown last pages left open: the page falls outside
+ * OpenAlex's pages for 2.03%, and outside with a title scoring under 0.9 for 0.38% (0.35% at 0.8, 0.43% at 0.95).
+ * ZD 31821's two wrong matches score 0.55 and 0.21 folded.
  */
 export const PAGES_OVERRIDE_TITLE_SIMILARITY = 0.9;
 
 /**
+ * A title reduced to what makes it the same title: no accents, case, punctuation or extra spaces, letters and digits
+ * of any script kept. titleSimilarity alone reads only ASCII words, so it scores two identical Chinese titles 0.
+ */
+function foldTitle(title: unknown): string {
+  return String(title ?? '')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+/** True when two titles are the same once folded, or so close that a typo in the pages is the likelier story. */
+function nearIdenticalTitles(a: unknown, b: unknown): boolean {
+  const foldedA = foldTitle(a);
+  const foldedB = foldTitle(b);
+  if (foldedA !== '' && foldedA === foldedB) return true;
+  return titleSimilarity(foldedA, foldedB) >= PAGES_OVERRIDE_TITLE_SIMILARITY;
+}
+
+/** A single number this high is an article number, not a page. */
+const MIN_ARTICLE_NUMBER = 10000;
+
+/**
  * Page text as [first, last]: "129-146", "129–146", "pp. 129-146", "p. 134", "134", and "1129-46" (= 1129-1146).
- * Null for anything else (roman numerals, article numbers like "e0012", several ranges), so only plain pages compare.
+ * Null for anything else, so only plain pages compare: roman numerals, several ranges, and article or supplement
+ * numbers, which show as a letter joined to the digits ("e0012", "S134"), a leading zero ("045001") or a single number
+ * of 5 or more digits.
  */
 export function pageRange(text: unknown): [number, number] | null {
   if (typeof text === 'number') text = String(text);
   if (typeof text !== 'string') return null;
-  const s = text.trim().replace(/^(?:págs?|pags?|pgs?|pp|p|s)\.?\s*(?=\d)/i, '');
-  const m = /^(\d{1,6})(?:\s*[-‐‑‒–—]\s*(\d{1,6}))?$/.exec(s);
-  if (!m) return null;
+  const s = text.trim().replace(/^(?:págs?|pags?|pgs?|pp|p|s)(?:\.\s*|\s+)(?=\d)/i, '');
+  const m = /^([1-9]\d{0,5})(?:\s*[-‐‑‒–—]\s*(\d{1,6}))?$/.exec(s);
+  if (!m || m[2] === '0') return null;
   const first = Number(m[1]);
   let last = m[2] === undefined ? first : Number(m[2]);
   if (m[2] !== undefined && last < first && m[2].length < m[1].length) {
     // Shortened last page: 1129-46 means 1129-1146.
     last = Number(m[1].slice(0, m[1].length - m[2].length) + m[2]);
+  } else if (m[2]?.startsWith('0')) {
+    return null; // a leading zero is fine only in a shortened last page (1105-09)
   }
   if (last < first) return null;
+  if (last === first && first >= MIN_ARTICLE_NUMBER) return null;
   return [first, last];
 }
 
-/** The work's own pages (biblio), when both are plain page numbers (or only a first page). */
+/**
+ * The work's own pages (biblio), when both are plain page numbers. With only a first page the end is unknown, not the
+ * same page, so the range is left open.
+ */
 function workPageRange(work: any): [number, number] | null {
   const fp = work?.biblio?.first_page;
   const lp = work?.biblio?.last_page;
   if (typeof fp !== 'string' || !/^\d{1,6}$/.test(fp.trim())) return null;
-  if (lp == null || lp === '') return pageRange(fp);
+  if (lp == null || lp === '') {
+    const only = pageRange(fp);
+    return only && [only[0], Infinity];
+  }
   if (typeof lp !== 'string' || !/^\d{1,6}$/.test(lp.trim())) return null;
   return pageRange(`${fp.trim()}-${lp.trim()}`);
 }
 
 /**
  * True when the CV entry and the work both give plain pages and the two ranges don't meet: an abstract on p. 134 of a
- * proceedings is not an article on pp. 231-251 of a journal (ZD 31821).
+ * proceedings is not an article on pp. 231-251 of a journal (ZD 31821). A work with no last page conflicts only when
+ * the entry ends before the work starts.
  */
 export function pagesConflict(publication: CvPublication, work: any): boolean {
   const cv = pageRange(publication.pages);
@@ -384,16 +425,16 @@ export function pagesConflict(publication: CvPublication, work: any): boolean {
 }
 
 /**
- * The results a matcher may choose from: those whose pages could be the entry's, or whose title is near-identical.
- * Measured on publisher-deposited references (a person wrote the first page, the DOI names the true work): the cited
- * first page falls outside OpenAlex's pages for 1.69% of 26.3M pairs (oxjob #4529); the title override above keeps
- * about four in five of those.
+ * The results Jev may choose from: those whose pages could be the entry's, or whose title is near-identical.
+ * Measured, before the same two changes, on publisher-deposited references (a person wrote the first page, the DOI
+ * names the true work): the cited first page falls outside OpenAlex's pages for 1.69% of 26.3M pairs (oxjob #4529);
+ * the title override above keeps about four in five of those.
  */
 function withoutPageConflicts(results: any[] | undefined, publication: CvPublication): any[] | undefined {
   if (!results || !pageRange(publication.pages)) return results;
   return results.filter((r) => {
     if (!pagesConflict(publication, r)) return true;
-    if (titleSimilarity(publication.title, r.display_name) >= PAGES_OVERRIDE_TITLE_SIMILARITY) return true;
+    if (nearIdenticalTitles(publication.title, r.display_name)) return true;
     console.log(
       `  Pages rule out "${String(r.display_name ?? '').substring(0, 50)}" (pp. ${r.biblio?.first_page}-${r.biblio?.last_page ?? ''}, CV ${publication.pages})`
     );

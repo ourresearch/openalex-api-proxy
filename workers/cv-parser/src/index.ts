@@ -228,7 +228,7 @@ For each publication, return a JSON array where each element has:
 - "year": the publication year (4-digit number), or null
 - "authors": a string with the author names as they appear, or null
 - "venue": where it appeared, as written: the journal, book, proceedings or event name, or null
-- "pages": the page or page range as written (for example "129-146" or "134"), or null
+- "pages": the page or page range as written (for example "129-146" or "p. 134"), or null. Use null for a total page count (like "14 pp." or "14 pages"), an article number, or a volume or issue number
 
 Important:
 - Strip any HTML tags, superscript markers, or formatting from titles
