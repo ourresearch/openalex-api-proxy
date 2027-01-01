@@ -1,0 +1,69 @@
+// POST /query/sort (oxjob #1660): is what someone typed in the website's one search box a search, a question or a
+// how-to? The query writer answers {"route": "search" | "ask" | "help"}. The website runs the ordinary search at once
+// and calls this beside it, so it is for the website only, free, and off every budget and per-second limit of the
+// person; past its own cap, or when anything fails, the answer is "search".
+import { networkOf } from "./uiToken";
+import { smallBody } from "./privateRequest";
+import { reportError } from "./sentry";
+
+/** Calls a network may make: a minute's worth at once, refilled one a second, and this many a UTC day. */
+export const SORTS_PER_MINUTE = 60;
+export const SORTS_PER_DAY = 1000;
+/** The query writer gives its model 2 s; this is for a writer that doesn't answer at all. */
+export const SORT_WAIT_MS = 3000;
+
+const ROUTES = ["search", "ask", "help"];
+const SEARCH = { route: "search" };
+
+export interface SortAnswer {
+    status: number;
+    body: Record<string, unknown>;
+    scope: 'query_sort' | 'query_sort_limit';  // as logged: _limit when the cap answered
+}
+
+export const isQuerySortPath = (normalizedPath: string): boolean => normalizedPath === 'query/sort';
+
+/** Counted on an object of its own, so nothing here touches a budget. Fails open, like the other per-network caps. */
+async function withinCap(ip: string | null, limiters: DurableObjectNamespace): Promise<boolean> {
+    try {
+        const limiter = limiters.get(limiters.idFromName(`sort:${networkOf(ip) ?? ip ?? "anon"}`));
+        const ask = (path: string, body: object) => limiter
+            .fetch(`http://internal/${path}`, { method: "POST", body: JSON.stringify(body) })
+            .then(r => r.json() as Promise<{ success: boolean }>);
+        // /check-boolean is the limiter's plain "one per interval, with a burst" gate; on this object it times sorts.
+        const minute = await ask('check-boolean', { intervalMs: 60_000 / SORTS_PER_MINUTE, burst: SORTS_PER_MINUTE });
+        if (!minute.success) return false;
+        return (await ask('check', { dailyLimit: SORTS_PER_DAY, perSecondLimit: SORTS_PER_MINUTE, credits: 1 })).success;
+    } catch (error) {
+        reportError(error, { site: "query_sort_limit" });
+        return true;
+    }
+}
+
+/** Never throws. The writer gets the body alone: no key, address or other header of the person's. */
+export async function querySort(req: Request, trustedUi: boolean,
+    env: { RATE_LIMITER: DurableObjectNamespace; QUERY_WRITER?: Fetcher }): Promise<SortAnswer> {
+    const answer = (status: number, body: Record<string, unknown>): SortAnswer => ({ status, body, scope: 'query_sort' });
+    if (req.method !== "POST") {
+        return answer(405, { error: "Method Not Allowed", message: 'POST {"text": "..."} to /query/sort.' });
+    }
+    if (!trustedUi) {
+        return answer(403, { error: "Forbidden", message: "This endpoint is only for the search box on openalex.org. To search, use /works?search=..." });
+    }
+    if (!await withinCap(req.headers.get("CF-Connecting-IP"), env.RATE_LIMITER)) {
+        return { status: 200, body: SEARCH, scope: 'query_sort_limit' };
+    }
+    try {
+        const body = await smallBody(req);
+        if (body === null || !env.QUERY_WRITER) return answer(200, SEARCH);
+        const res = await env.QUERY_WRITER.fetch("https://api.openalex.org/query/sort", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body, signal: AbortSignal.timeout(SORT_WAIT_MS),
+        });
+        const said = await res.json() as { route?: string; error?: string };
+        if (res.status === 400) return answer(400, { error: "Invalid request body", message: said.error });
+        return answer(200, res.ok && ROUTES.includes(said.route ?? "") ? { route: said.route } : SEARCH);
+    } catch (error) {
+        reportError(error, { site: "query_sort" });
+        return answer(200, SEARCH);
+    }
+}

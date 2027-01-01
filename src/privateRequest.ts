@@ -38,7 +38,7 @@ export async function unwrapPrivateRequest(req: Request): Promise<Request> {
  * The body's text, or null when it is too big. Anyone can post here, and this runs before the key check, so no more than
  * the limit is ever held, whatever the Content-Length says or if there is none.
  */
-async function smallBody(req: Request): Promise<string | null> {
+export async function smallBody(req: Request): Promise<string | null> {
     if (Number(req.headers.get("Content-Length")) > MAX_PRIVATE_BODY_BYTES) return null;
     const reader = req.clone().body?.getReader();
     if (!reader) return "";

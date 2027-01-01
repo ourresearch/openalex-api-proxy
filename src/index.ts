@@ -23,6 +23,7 @@ import {
     GLOBAL_HEALTH_DO_NAME, SEMANTIC_HEALTH_DO_NAME, PROFILE_HEADER,
 } from "./searchHealth";
 import { reportError, withErrorReporting, SentryEnv } from "./sentry";
+import { isQuerySortPath, querySort } from "./querySort";
 import { isPrivateRequest, privatePath, privateRequestOf, unwrapPrivateRequest } from "./privateRequest";
 import { isApiRootRequest, apiRootResponse } from "./apiRoot";
 import { isApiKeysPath, apiKeysHowResponse, readApiKeysBody, apiKeysFacts, apiKeysRequest, ASK_FOR_A_KEY, UNKNOWN_KEY_MESSAGE, KEY_NOT_ACTIVATED_MESSAGE, API_KEYS_ENFORCED_MESSAGE, API_KEY_ASKS_PER_NETWORK_PER_DAY, API_KEY_ASKS_REFUSED_MESSAGE } from "./apiKeys";
@@ -411,6 +412,21 @@ const handler = {
         );
         const trustedUi = uiTokenVerify.valid;
         if (uiTokenHeader && !trustedUi && uiTokenVerify.reason !== "no_secret") uiTokenRefused.add(req);
+
+        // The website's "is this a search or a question?" (oxjob #1660; querySort.ts): answered here, before the key check
+        // and every budget and limit, so it can't cost the person anything or refuse their search.
+        if (isQuerySortPath(normalizedPath)) {
+            const sorted = await querySort(req, trustedUi, env);
+            logAnalytics({
+                ctx, env, apiKey: null, req, url: new URL('/query/sort', url), scope: sorted.scope,  // no query string: it may hold a key or the text
+                responseTime: Date.now() - startTime,
+                statusCode: sorted.status, rateLimit: 0, rateLimitRemaining: 0,
+                endpointType: 'query_sort', creditCost: 0, trustedUi,
+            });
+            const res = json(sorted.status, sorted.body);
+            if (sorted.status === 405) res.headers.set("Allow", "POST");
+            return res;
+        }
 
         let apiKey = getApiKeyFromRequest(req, url);
         let hasValidApiKey = false;
