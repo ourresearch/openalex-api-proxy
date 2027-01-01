@@ -225,4 +225,16 @@ describe('matchPublication on ZD 31821', () => {
       work: { id: W2581721207.id },
     });
   });
+
+  it('reads through HTML tags in the OpenAlex title, with Jev and without', async () => {
+    const biblio = { first_page: '129', last_page: '136' };
+    const tagged = { ...W2581721207, display_name: 'Effects of CO<sub>2</sub> on <i>Quercus</i> growth', biblio };
+    const entry = { title: 'Effects of CO2 on Quercus growth', year: 2017, pages: '1-8' };
+    stub([tagged], null);
+    expect((await matchPublication(entry))?.work.id).toBe(tagged.id); // Jev down: the folded titles are equal
+    setJevKey('k');
+    resetJevPause();
+    stub([tagged], tagged.display_name);
+    expect((await matchPublication(entry))?.work.id).toBe(tagged.id);
+  });
 });

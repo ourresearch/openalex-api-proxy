@@ -348,11 +348,12 @@ async function pick(
 export const PAGES_OVERRIDE_TITLE_SIMILARITY = 0.9;
 
 /**
- * A title reduced to what makes it the same title: no accents, case, punctuation or extra spaces, letters and digits
+ * A title reduced to what makes it the same title: no tags, accents, case, punctuation or extra spaces, letters and digits
  * of any script kept. titleSimilarity alone reads only ASCII words, so it scores two identical Chinese titles 0.
  */
 function foldTitle(title: unknown): string {
   return String(title ?? '')
+    .replace(/<\/?[a-z][^>]*>/gi, '') // OpenAlex titles carry tags (CO<sub>2</sub>) that a CV's don't
     .normalize('NFKD')
     .replace(/\p{M}/gu, '')
     .toLowerCase()
