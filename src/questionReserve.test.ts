@@ -54,7 +54,7 @@ describe('the question reserve', () => {
     it('says what is left, when it refills and where to add funds', async () => {
         const { res, body } = await ask('10000-0', 9600);
         expect(body).toMatchObject({ error: 'Rate limit exceeded', reason: 'question_reserve', dailyRemainingUsd: 0.04, creditsRemaining: 400 });
-        expect(body.message).toMatch(/^Questions in plain words need at least \$0\.10 of budget left\. You have \$0\.04 left, which still covers ordinary searches here, in the API and in Claude\. Your daily budget refills at \d\d:\d\d UTC\. To ask more now, add funds at https:\/\/openalex\.org\/pricing$/);
+        expect(body.message).toMatch(/^Questions in plain words need at least \$0\.10 of budget left\. You have \$0\.04 left, which still covers ordinary searches on the website, in the API and in Claude\. Your daily budget refills at \d\d:\d\d UTC\. To ask more now, add funds at https:\/\/openalex\.org\/pricing$/);
         expect(Math.abs(body.retryAfter - Number(res.headers.get('X-RateLimit-Reset')))).toBeLessThanOrEqual(1);
         expect((await ask('10000-0', 9995)).body.message).not.toContain('covers ordinary searches');
     });
@@ -75,11 +75,23 @@ describe('the question reserve', () => {
     });
 
     it('is half the day for a small daily limit', async () => {
-        expect([0, 1000, 1999, 2000, 10000].map(queryTextReserve)).toEqual([0, 500, 999, 1000, 1000]);
+        expect([0, 1000, 1999, 2000, 10000].map(queryTextReserve)).toEqual([1000, 500, 999, 1000, 1000]);
         expect((await ask('1000-0', 500)).res.status).toBe(200);
         const { body } = await ask('1000-0', 501);
         expect(body.reason).toBe('question_reserve');
         expect(body.message).toContain('at least $0.05 of budget left');
+    });
+
+    it('keeps the whole reserve for an account with prepaid only, and promises it no daily refill', async () => {
+        expect((await ask('0-1000', 0)).res.status).toBe(200);
+        const { body, spent } = await ask('0-999', 0);
+        expect([body.reason, spent]).toEqual(['question_reserve', [0, 0]]);
+        expect(body.message).not.toContain('refills');
+    });
+
+    it('promises searches only when one of the two budgets can pay for one', async () => {
+        expect((await ask('10000-5', 9995)).body.message).not.toContain('covers ordinary searches');
+        expect((await ask('10000-10', 9995)).body.message).toContain('covers ordinary searches');
     });
 
     it('with nothing left it is still the daily budget', async () => {

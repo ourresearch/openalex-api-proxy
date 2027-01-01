@@ -17,11 +17,11 @@ export const QUERY_TEXT_ENTRY_CREDITS = 1;
 /**
  * A question is let in only while this much is left, daily plus prepaid, so questions stop before they use up what the
  * same person's ordinary searches run on, here, in the API and in Claude (oxjob #1660). At most half the daily limit,
- * so that an account with a small one can still ask.
+ * so that an account with a small one can still ask; prepaid only (no daily limit) keeps the whole reserve.
  */
 export const QUERY_TEXT_RESERVE_CREDITS = 1000;
 export function queryTextReserve(dailyLimit: number): number {
-    return Math.min(QUERY_TEXT_RESERVE_CREDITS, Math.floor(dailyLimit / 2));
+    return dailyLimit > 0 ? Math.min(QUERY_TEXT_RESERVE_CREDITS, Math.floor(dailyLimit / 2)) : QUERY_TEXT_RESERVE_CREDITS;
 }
 
 /**

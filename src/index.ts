@@ -1373,11 +1373,11 @@ const handler = {
             } else if (rateLimitResult.limitType === 'first_dollar') {
                 message = firstDollarMessage(creditsToUsd(firstDollarPace), rateLimitResult.retryAfter ?? 1);
             } else if (rateLimitResult.limitType === 'reserve') {
-                const left = (rateLimitResult.remaining ?? 0) + (rateLimitResult.onetimeRemaining ?? 0);
-                message = `Questions in plain words need at least $${creditsToUsd(reserve!).toFixed(reserve! % 100 ? 4 : 2)} of budget left. You have $${creditsToUsd(left)} left` +
-                    // one search costs 10 credits
-                    `${left >= 10 ? ", which still covers ordinary searches here, in the API and in Claude" : ""}. ` +
-                    `Your daily budget refills at ${resetClock(resetMinute)}. To ask more now, add funds at https://openalex.org/pricing`;
+                const daily = rateLimitResult.remaining ?? 0, prepaid = rateLimitResult.onetimeRemaining ?? 0;
+                message = `Questions in plain words need at least $${creditsToUsd(reserve!).toFixed(reserve! % 100 ? 4 : 2)} of budget left. You have $${creditsToUsd(daily + prepaid)} left` +
+                    // one search costs 10 credits, all from one of the two
+                    `${Math.max(daily, prepaid) >= 10 ? ", which still covers ordinary searches on the website, in the API and in Claude" : ""}. ` +
+                    `${limit > 0 ? `Your daily budget refills at ${resetClock(resetMinute)}. ` : ""}To ask more now, add funds at https://openalex.org/pricing`;
             } else if (!apiKey) {
                 // Anonymous: the exhausted budget is the free per-IP one, shared by
                 // everyone behind the same NAT (an office, a campus). Say so, and say
