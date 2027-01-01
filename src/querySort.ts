@@ -23,7 +23,25 @@ export interface SortAnswer {
 
 export const isQuerySortPath = (normalizedPath: string): boolean => normalizedPath === 'query/sort';
 
-/** Counted on an object of its own, so nothing here touches a budget. Fails open, like the other per-network caps. */
+/** The body's "text", or "" when there is none (the writer answers 400). */
+function readText(body: string): string {
+    try {
+        const { text } = JSON.parse(body) ?? {};
+        return typeof text === "string" ? text : "";
+    } catch {
+        return "";
+    }
+}
+
+/** What went wrong, for Sentry: a fixed name, never the error itself, which could quote what the person typed. */
+const reportTrouble = (site: string, error: unknown) =>
+    reportError(new Error(`${site}: ${error instanceof Error ? error.name : "unknown"}`), { site });
+
+/**
+ * Counted on an object of its own, so nothing here touches a budget. Fails closed, unlike the other per-network caps:
+ * the calls behind it cost us money, and "search" is always a good answer. A minute's worth may come at once, so a
+ * network's first minute can reach about twice SORTS_PER_MINUTE.
+ */
 async function withinCap(ip: string | null, limiters: DurableObjectNamespace): Promise<boolean> {
     try {
         const limiter = limiters.get(limiters.idFromName(`sort:${networkOf(ip) ?? ip ?? "anon"}`));
@@ -35,12 +53,12 @@ async function withinCap(ip: string | null, limiters: DurableObjectNamespace): P
         if (!minute.success) return false;
         return (await ask('check', { dailyLimit: SORTS_PER_DAY, perSecondLimit: SORTS_PER_MINUTE, credits: 1 })).success;
     } catch (error) {
-        reportError(error, { site: "query_sort_limit" });
-        return true;
+        reportTrouble("query_sort_limit", error);
+        return false;
     }
 }
 
-/** Never throws. The writer gets the body alone: no key, address or other header of the person's. */
+/** Never throws. The writer gets the text alone: no other field of the body, no key, address or header of the person's. */
 export async function querySort(req: Request, trustedUi: boolean,
     env: { RATE_LIMITER: DurableObjectNamespace; QUERY_WRITER?: Fetcher }): Promise<SortAnswer> {
     const answer = (status: number, body: Record<string, unknown>): SortAnswer => ({ status, body, scope: 'query_sort' });
@@ -56,14 +74,15 @@ export async function querySort(req: Request, trustedUi: boolean,
     try {
         const body = await smallBody(req);
         if (body === null || !env.QUERY_WRITER) return answer(200, SEARCH);
+        const text = readText(body);
         const res = await env.QUERY_WRITER.fetch("https://api.openalex.org/query/sort", {
-            method: "POST", headers: { "Content-Type": "application/json" }, body, signal: AbortSignal.timeout(SORT_WAIT_MS),
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(SORT_WAIT_MS),
         });
         const said = await res.json() as { route?: string; error?: string };
         if (res.status === 400) return answer(400, { error: "Invalid request body", message: said.error });
         return answer(200, res.ok && ROUTES.includes(said.route ?? "") ? { route: said.route } : SEARCH);
     } catch (error) {
-        reportError(error, { site: "query_sort" });
+        reportTrouble("query_sort", error);
         return answer(200, SEARCH);
     }
 }

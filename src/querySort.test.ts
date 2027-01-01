@@ -1,7 +1,8 @@
 // POST /query/sort (oxjob #1660): for the website only, free, on a cap of its own, and "search" whenever it can't say.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mintUiToken } from './uiToken';
-import { SORTS_PER_DAY, SORTS_PER_MINUTE } from './querySort';
+import { querySort, SORTS_PER_DAY, SORTS_PER_MINUTE } from './querySort';
+import { withErrorReporting } from './sentry';
 import { runWorker, RunOptions, today, DOUBLE7_TRUSTED_UI, HARNESS_IP, HARNESS_UI_SECRET } from './testHarness';
 import type { RateLimiter } from './rateLimiter';
 
@@ -122,9 +123,11 @@ describe('the cap per network', () => {
         expect(checks[0].bucket).toBe('sort:2001:db8:1:2::/64');
     });
 
-    it('a limiter that fails lets the call through', async () => {
+    it('a limiter that fails is a search, and no paid call', async () => {
         const RATE_LIMITER = { idFromName: (n: string) => n, get: () => ({ fetch: async () => { throw new Error('down'); } }) };
-        expect((await sort({ env: { RATE_LIMITER } })).body).toEqual({ route: 'ask' });
+        const { body, writer } = await sort({ env: { RATE_LIMITER } });
+        expect(body).toEqual({ route: 'search' });
+        expect(writer).not.toHaveBeenCalled();
     });
 });
 
@@ -160,12 +163,31 @@ describe('never fails loudly', () => {
 });
 
 describe('privacy', () => {
-    it('the writer gets the body and nothing about the person', async () => {
-        const { writer } = await sort({ path: '/query/sort?api_key=KEYSECRET', headers: { Authorization: 'Bearer KEYSECRET', 'X-OpenAlex-User-Id': 'user-x' } });
+    it('the writer gets the text and nothing else of the body, or about the person', async () => {
+        const { writer } = await sort({ body: JSON.stringify({ text: TEXT, api_key: 'KEYSECRET', page: 'x' }), path: '/query/sort?api_key=KEYSECRET', headers: { Authorization: 'Bearer KEYSECRET', 'X-OpenAlex-User-Id': 'user-x' } });
         const [url, init] = writer.mock.calls[0];
         expect(url).toBe('https://api.openalex.org/query/sort');
         expect(init.body).toBe(JSON.stringify({ text: TEXT }));
         expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+    });
+
+    it('tells Sentry what kind of trouble it was, never the error, which could quote the text', async () => {
+        const sent: string[] = [], pending: Promise<unknown>[] = [];
+        vi.stubGlobal('fetch', async (_u: string, init: any) => {
+            sent.push(typeof init.body === 'string' ? init.body : new TextDecoder().decode(init.body));
+            return new Response('{}');
+        });
+        const limiter = { fetch: async () => new Response('{"success":true}') };
+        const env = {
+            SENTRY_DSN: 'https://abc@o1.ingest.us.sentry.io/2', RATE_LIMITER: { idFromName: (n: string) => n, get: () => limiter },
+            QUERY_WRITER: { fetch: async () => { throw new TypeError(TEXT); } },
+        } as any;
+        const request = new Request('https://api.openalex.org/query/sort', { method: 'POST', body: JSON.stringify({ text: TEXT }) });
+        const out = await withErrorReporting({ env, waitUntil: (p) => pending.push(p), request }, 'fetch', () => querySort(request, true, env));
+        await Promise.all(pending);
+        expect(out.body).toEqual({ route: 'search' });
+        expect(sent.join('\n')).toContain('query_sort: TypeError');
+        expect(sent.join('\n')).not.toMatch(/zebrafish/);
     });
 
     it('logs one row as query_sort, with neither the text nor the key in it or on the console', async () => {
