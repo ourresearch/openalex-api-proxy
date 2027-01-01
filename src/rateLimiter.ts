@@ -190,6 +190,7 @@ export class RateLimiter implements DurableObject {
             maxWaitMs?: number;        // hold a call up to this long for its turn instead of refusing it (oxjob #4119)
             burst?: number;            // calls a gate lets through at once before spacing them (default 1)
             lane?: string;             // whose gate state to use (default '')
+            minBalance?: number;       // /check: refuse unless daily plus prepaid holds this much; only `credits` is charged (oxjob #1660)
             resetMinute?: number;      // the budget's reset minute after 00:00 UTC (oxjob #3584); absent = midnight UTC
         }>();
         const { dailyLimit, perSecondLimit, credits = 1, onetimeBalance = 0, maxWaitMs = 0, burst = 1, lane = '' } = body;
@@ -465,6 +466,18 @@ export class RateLimiter implements DurableObject {
         const dailyRemaining = dailyLimit - this.dailyCounter!.count;
         const onetimeAvailable = Math.max(0, onetimeBalance - this.onetimeCounter!.consumed);
         let fromOnetime = false;
+
+        // The call would fit, but must leave a reserve (oxjob #1660). Nothing is charged.
+        if ((dailyRemaining >= credits || onetimeAvailable >= credits)
+            && Math.max(0, dailyRemaining) + onetimeAvailable < (body.minBalance ?? 0)) {
+            return Response.json({
+                success: false,
+                remaining: Math.max(0, dailyRemaining),
+                onetimeRemaining: onetimeAvailable,
+                retryAfter: Math.ceil((dayEndsAt(resetMinute, this.dailyCounter!.date) - now) / 1000),
+                limitType: 'reserve'
+            });
+        }
 
         if (dailyRemaining >= credits) {
             // Daily pool has enough — use daily

@@ -6,7 +6,7 @@ import { Client } from "pg";
 import { RateLimiter } from "./rateLimiter";
 import { actualCreditCost, originPrice, creditsRemainingForOrigin, settleCredits, profileFixCredits, ORIGIN_COST_HEADER, ORIGIN_REFUND_HEADER, CREDITS_REMAINING_HEADER, GRANDFATHERED_HEADER, WEBSITE_HEADER, RERANK_SHED_HEADER, RERANK_CREDITS_HEADER } from "./creditReconcile";
 import { logAnalytics, markRerankShed, setRequestPerson, setRequestWaited, shouldSampleEsTook } from "./analytics";
-import { classifyEndpoint, entityFamily, isEntitySearch, countBooleanOperators, countWideOrTerms, WIDE_OR_MAX_TERMS, EndpointClassification, isRerank, bodyAsksRerank, rerankCredits, RERANK_CREDITS, queryTextAllowed, queryWriterRequest, REFERENCE_CHECK_CREDITS } from "./endpointClassifier";
+import { classifyEndpoint, entityFamily, isEntitySearch, countBooleanOperators, countWideOrTerms, WIDE_OR_MAX_TERMS, EndpointClassification, isRerank, bodyAsksRerank, rerankCredits, RERANK_CREDITS, queryTextAllowed, queryTextReserve, queryWriterRequest, REFERENCE_CHECK_CREDITS } from "./endpointClassifier";
 import { LONGEST_LIST_MS, referenceCheckMethodRefusal, referenceCheckRequest, referenceCheckCredits, referenceCheckIntervalMs, referenceCheckPaceMessage } from "./referenceCheck";
 import { f1Reason, f1Message } from "./f1Validation";
 import { checkSearchVolume, searchVolumeMessage } from "./searchVolumeGate";
@@ -1299,7 +1299,7 @@ const handler = {
             retryAfter?: number;
             remaining?: number;
             onetimeRemaining?: number;
-            limitType?: 'per_second' | 'daily' | 'first_dollar';
+            limitType?: 'per_second' | 'daily' | 'first_dollar' | 'reserve';
             creditsUsed?: number;
             creditsRequired?: number;
             fromOnetime?: boolean;
@@ -1312,9 +1312,10 @@ const handler = {
         // each keeps its own per-second limit inside it (oxjob #2471). A person's keys share theirs, as before.
         const orgRateKey = creditsBucket?.startsWith('org:') ? apiKey : undefined;
         const rateKey = !connector ? orgRateKey : orgRateKey ? `connector:${orgRateKey}` : 'connector';
+        const reserve = classification.type === 'query_text' ? queryTextReserve(limit) : undefined;  // oxjob #1660
         const checkBody = () => JSON.stringify({
             dailyLimit: limit, perSecondLimit: Math.ceil(perSecondLimit / shares), credits: creditCost, onetimeBalance: onetimeCreditsBalance,
-            firstDollarPace: onetimeCreditsBalance > 0 ? 0 : firstDollarPace, rateKey, resetMinute, ...connectorTurn(),
+            firstDollarPace: onetimeCreditsBalance > 0 ? 0 : firstDollarPace, rateKey, resetMinute, minBalance: reserve, ...connectorTurn(),
         });
         try {
             rateLimitResult = await limiter.fetch("http://internal/check", { method: "POST", body: checkBody() }).then(res => res.json());
@@ -1329,11 +1330,11 @@ const handler = {
         // cached balance might be wrong: the user may have just bought prepaid credit
         // that this isolate's API_KEY_CACHE hasn't picked up yet (TTL ≤60s, per-isolate).
         // Re-read the balance fresh from the DB once and retry the check. Safe because
-        // the failed /check above hit the "both pools exhausted" branch, which returns
+        // the failed /check above hit the "both pools exhausted" or reserve branch, which return
         // before consuming anything — so the retry can't double-charge. Throttled per
         // key so a genuinely-empty client can't hammer the DB on every blocked request.
         if (!rateLimitResult.success
-            && rateLimitResult.limitType === 'daily'
+            && (rateLimitResult.limitType === 'daily' || rateLimitResult.limitType === 'reserve')
             && apiKey
             && usedCachedAuth) {
             const lastRecheck = LAST_TOPUP_RECHECK.get(apiKey) ?? 0;
@@ -1371,6 +1372,12 @@ const handler = {
                     `affected ($${dailyRemainingUsd} left today). Retry after ${Math.ceil(rateLimitResult.retryAfter || 1)}s. Limits: ${RATE_LIMITS_DOCS}`;
             } else if (rateLimitResult.limitType === 'first_dollar') {
                 message = firstDollarMessage(creditsToUsd(firstDollarPace), rateLimitResult.retryAfter ?? 1);
+            } else if (rateLimitResult.limitType === 'reserve') {
+                const left = (rateLimitResult.remaining ?? 0) + (rateLimitResult.onetimeRemaining ?? 0);
+                message = `Questions in plain words need at least $${creditsToUsd(reserve!).toFixed(reserve! % 100 ? 4 : 2)} of budget left. You have $${creditsToUsd(left)} left` +
+                    // one search costs 10 credits
+                    `${left >= 10 ? ", which still covers ordinary searches here, in the API and in Claude" : ""}. ` +
+                    `Your daily budget refills at ${resetClock(resetMinute)}. To ask more now, add funds at https://openalex.org/pricing`;
             } else if (!apiKey) {
                 // Anonymous: the exhausted budget is the free per-IP one, shared by
                 // everyone behind the same NAT (an office, a campus). Say so, and say
@@ -1393,7 +1400,8 @@ const handler = {
                 error: "Rate limit exceeded",
                 message,
                 reason: isPerSecond ? "requests_per_second"
-                    : rateLimitResult.limitType === 'first_dollar' ? "first_dollar" : "daily_budget",
+                    : rateLimitResult.limitType === 'first_dollar' ? "first_dollar"
+                    : rateLimitResult.limitType === 'reserve' ? "question_reserve" : "daily_budget",
                 ...(isPerSecond ? { perSecondLimit } : {}),
                 retryAfter: rateLimitResult.retryAfter,
                 // New USD fields

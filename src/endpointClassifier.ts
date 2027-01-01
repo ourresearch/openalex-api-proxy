@@ -7,12 +7,22 @@ export type EndpointType = 'singleton' | 'list' | 'search' | 'content' | 'semant
 
 /**
  * Natural language to OQL (oxjob #1494): /query/text writes the query with a model, so it costs what the model cost
- * us. It is let in for one credit (anyone with some budget left can ask) and then settled to the query writer's
+ * us. It is let in for one credit (if the reserve below is left) and then settled to the query writer's
  * X-Credits-Cost (settleCredits; typically 200-500 credits, $0.02-0.05). When a question costs more than the caller
  * had left, the overrun lands on the daily counter, never on prepaid, and we absorb it: simpler than a hold
  * (Jason, 2026-10-11). 10,000 credits = $1.
  */
 export const QUERY_TEXT_ENTRY_CREDITS = 1;
+
+/**
+ * A question is let in only while this much is left, daily plus prepaid, so questions stop before they use up what the
+ * same person's ordinary searches run on, here, in the API and in Claude (oxjob #1660). At most half the daily limit,
+ * so that an account with a small one can still ask.
+ */
+export const QUERY_TEXT_RESERVE_CREDITS = 1000;
+export function queryTextReserve(dailyLimit: number): number {
+    return Math.min(QUERY_TEXT_RESERVE_CREDITS, Math.floor(dailyLimit / 2));
+}
 
 /**
  * The /query/text gate: is one of the key's accounts (user id, org id) in the comma-separated allowlist? `*` lets in
