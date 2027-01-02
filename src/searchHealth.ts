@@ -199,7 +199,7 @@ export interface AnonBucket {
 }
 
 // A keyless search that looks up an exact quote in papers' full text takes several places in the bucket (oxjob #4131).
-// 29 Dec 2026: one program sent ~400 of them a minute from Anthropic's cloud, well inside its 20/s, and they were 15%
+// 29 Dec 2026: one program sent ~400 of them a minute from a shared cloud, well inside its 20/s, and they were 15%
 // of the cluster's work (up to a third of its disk reads) while ~85% of ordinary keyless searches were refused. It was 8
 // places at first. Two later fits of disk reads (283 minutes, then 90) put one at 80 and 43 ordinary searches, and 230 a
 // minute passed at YELLOW (60/s) and slowed searches with a key from ~400 to ~660 ms while CPU stayed under 50%. So 40,
